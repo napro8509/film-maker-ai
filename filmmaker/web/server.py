@@ -1819,7 +1819,7 @@ def create_app(workspace: Path, *, port: int = 8765, token: str | None = None) -
         scenes = {s.id: s for s in sb.scenes}
         if body.scene_id is not None and body.scene_id not in scenes:
             raise HTTPException(404, f"Không có cảnh {body.scene_id}")
-        talking = [s for s in sb.scenes if s.spoken_lines() or (s.video_shot and s.video_shot.speaker)]
+        talking = [s for s in sb.scenes if s.spoken_lines() or (s.video_shot and s.video_shot.spoken())]
         s = scenes[body.scene_id] if body.scene_id else (talking or sb.scenes)[0]
         return {
             "scene": s.id,

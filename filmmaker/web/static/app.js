@@ -189,6 +189,16 @@ function subtitleFields(sb, sc, onChange) {
 /* Basic films with dialogue: the subtitle is the speaker's line (never typed apart, so what is read on screen is
    what the video model is asked to say); only the other tracks' translations are editable. */
 function dialogueSubFields(sb, sc, onChange) {
+  const said = beatLines(sc);
+  if (said.length) {
+    const primary = primarySubCode(sb);
+    return h("div", { class: "stack tight" },
+      h("p", { class: "help" }, h("b", {}, "Thoại"), " · ", said.map(([who, l], n) => h("span", {}, n ? " · " : "", `${who}: “${l}”`)),
+        h("span", { class: "sub" }, " — mỗi câu là một dòng phụ đề, hiện đúng mốc của tiểu cảnh; sửa ở ô Câu thoại của tiểu cảnh.")),
+      noSubs(sb) ? null : h("div", { class: "grid2" }, SUB_TRACKS.filter(([code]) => code !== primary).map(([code, label]) => field(`Phụ đề ${label}`,
+        h("textarea", { rows: said.length, lang: code, value: sc.subtitles?.[code] || "", placeholder: "Mỗi câu một dòng. Để trống: tự dịch khi ghép phim",
+          oninput: (e) => { setSubLine(sb, sc, code, e.target.value); onChange(); } })))));
+  }
   const sp = sc.video_shot?.speaker, line = normLine(sp?.line);
   if (!line) return h("p", { class: "help" }, h("b", {}, "Không thoại"), " · cảnh này không có ai nói nên không có phụ đề. Muốn có thoại, mở “Người nói” ở trên và nhập câu thoại.");
   const who = normLine(sp.visual_tag) || normLine(sp.position) || "người nói";
@@ -2056,6 +2066,68 @@ async function openPromptRules(sb) {
    the others silent, no long negatives. Empty parts are dropped; an empty shot falls back to scene.prompt. */
 const SHOT_MAX_WORDS = 12;
 const wordCount = (t) => (String(t || "").match(/[\p{L}\p{N}'-]+/gu) || []).length;
+/* Timed parts (video_shot.beats): [who, line] of every part that says something, in order. */
+const beatLines = (sc) => (Array.isArray(sc.video_shot?.beats) ? sc.video_shot.beats : [])
+  .filter((b) => normLine(b.line) && normLine(b.speaker || b.subject)).map((b) => [normLine(b.speaker || b.subject), normLine(b.line)]);
+/* Rough seconds to say a line (same rule as durations.speech_seconds): Thai-like scripts by characters, Vietnamese
+   by syllables, else by words. */
+function speechSeconds(text) {
+  const t = normLine(text);
+  if (!t) return 0;
+  const letters = [...t].filter((c) => /[\p{L}\p{N}\p{Mn}]/u.test(c));
+  const thai = letters.filter((c) => /[\u0E00-\u0EFF\u1780-\u17FF]/.test(c)).length;
+  if (thai && thai >= letters.length / 2) return thai / 7.5;
+  const cjk = letters.filter((c) => /[\u4E00-\u9FFF]/.test(c)).length;
+  if (cjk && cjk >= letters.length / 2) return cjk / 4.5;
+  const vi = /[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i.test(t);
+  return wordCount(t) / (vi ? 3.5 : 2.6);
+}
+const beatNeed = (b) => (normLine(b.line) ? Math.max(1, speechSeconds(b.line) + 0.7) : 1.5);
+const BEAT_SHOTS = ["close-up", "medium close-up", "medium shot", "over-the-shoulder", "two-shot", "wide shot", "extreme close-up"];
+function renderBeats(sb, sc, i, edit) {
+  const v = sc.video_shot, beats = v.beats;
+  const talk = sb.audio === "dialogue";
+  const syncLines = () => {
+    if (!talk) return;
+    const line = beatLines(sc).map(([, l]) => l).join("\n");
+    if (line !== (sc.narration || "")) { sc.narration = line || undefined; delete sc.subtitles; }
+  };
+  const dur = Number(sc.duration) || (String(sc.model || sb.model || "").includes("muse") ? 10 : 8);
+  const need = beats.reduce((a, b) => a + beatNeed(b), 0);
+  const inp = (b, key, ph, after) => h("input", { type: "text", placeholder: ph, value: b[key] || "", "aria-label": ph,
+    oninput: (e) => { b[key] = e.target.value; if (key === "line" || key === "speaker" || key === "subject") syncLines(); edit(); after && after(); } });
+  let t = 0;
+  return h("div", { class: "stack tight shot-beats" },
+    h("div", { class: "lbl" }, "Tiểu cảnh (chia mốc giây)",
+      h("span", { class: need > dur + 0.25 ? "hint warn-text" : "hint" },
+        ` · cần khoảng ${need.toFixed(1)} s / clip ${dur} s` + (need > dur + 0.25 ? " — quá dài: bớt một tiểu cảnh im lặng hoặc chuyển một câu sang cảnh sau" : ""))),
+    h("p", { class: "help" }, "Mỗi tiểu cảnh một cỡ cảnh; tiểu cảnh có câu thoại nên là cận / trung cận / qua vai của chính người nói. App tự tính mốc giây theo độ dài câu và ghi rõ ai nói câu nào trong prompt."),
+    beats.map((b, j) => {
+      const a = t; t += beatNeed(b);
+      return h("div", { class: "card stack tight shot-beat" },
+        h("div", { class: "row" }, h("b", {}, `Tiểu cảnh ${j + 1}`), h("span", { class: "hint" }, ` ≈ ${a.toFixed(1)}–${t.toFixed(1)} s`),
+          h("span", { class: "spacer" }),
+          h("button", { class: "btn ghost icon sm danger", title: "Xoá tiểu cảnh", "aria-label": "Xoá tiểu cảnh",
+            onclick: () => { beats.splice(j, 1); if (!beats.length) delete v.beats; syncLines(); edit(); renderMain(); } }, icon("trash"))),
+        h("div", { class: "grid2" },
+          field("Cỡ cảnh", h("input", { type: "text", list: `beat-shots-${i}`, value: b.shot || "", placeholder: "close-up",
+            oninput: (e) => { b.shot = e.target.value; edit(); } })),
+          field("Ai (vị trí + ngoại hình)", inp(b, "subject", "frame left, the old man in the grey shirt"))),
+        field("Hành động", inp(b, "action", "sets down his cup slowly")),
+        talk ? h("div", { class: "grid2" },
+          field("Người nói", inp(b, "speaker", "the old man in the grey shirt (trống: im lặng)")),
+          field("Câu thoại", inp(b, "line", "một câu ≤ 12 từ", () => renderMain()))) : null,
+        talk && normLine(b.line) ? h("div", { class: "grid2" },
+          field("Nhân vật nói", h("select", { value: b.character || "", "aria-label": "Nhân vật nói",
+            onchange: (e) => { if (e.target.value) b.character = e.target.value; else delete b.character; edit(); } },
+            h("option", { value: "" }, "— chưa chọn —"),
+            (sb.characters || []).filter((c) => c.name).map((c) => h("option", { value: c.name }, c.name)))),
+          field("Giọng · hướng nhìn", h("div", { class: "row" }, inp(b, "voice_style", "warm, slow"), inp(b, "gaze", "frame right")))) : null);
+    }),
+    h("datalist", { id: `beat-shots-${i}` }, BEAT_SHOTS.map((x) => h("option", { value: x }))),
+    h("div", {}, h("button", { class: "btn sm ghost", onclick: () => { beats.push({ shot: "close-up", subject: "", action: "" }); edit(); renderMain(); } },
+      icon("plus"), "Thêm tiểu cảnh")));
+}
 function renderShot(sb, sc, i) {
   const shot = () => (sc.video_shot = sc.video_shot && typeof sc.video_shot === "object" ? sc.video_shot : {});
   const tidy = () => {
@@ -2063,7 +2135,8 @@ function renderShot(sb, sc, i) {
     if (!v) return;
     if (v.speaker && !String(v.speaker.line || "").trim() && !String(v.speaker.visual_tag || "").trim()) delete v.speaker;
     if (Array.isArray(v.listeners) && !v.listeners.length) delete v.listeners;
-    if (!["camera", "action", "environment", "audio"].some((k) => String(v[k] || "").trim()) && !v.speaker && !v.listeners) delete sc.video_shot;
+    if (Array.isArray(v.beats) && !v.beats.length) delete v.beats;
+    if (!["camera", "action", "environment", "audio"].some((k) => String(v[k] || "").trim()) && !v.speaker && !v.listeners && !v.beats) delete sc.video_shot;
   };
   const edit = () => { tidy(); changed(); refreshZone(`shotwarn-${i}`); refreshZone(`chars-${i}`); };
   const shotObj = (make) => (make ? shot() : sc.video_shot);
@@ -2091,7 +2164,16 @@ function renderShot(sb, sc, i) {
     field("Hành động", input(shotObj, "action", "In the center, the little girl in the yellow dress widens her eyes and steps back", 2),
       talk && String(sc.video_shot?.speaker?.line || "").trim() ? "cảnh có người nói: video dùng Cử chỉ khi nói + Người nghe, ô này chỉ dự phòng" : "1–2 nhịp, thì hiện tại"),
     field("Chuyển động phụ & ánh sáng", input(shotObj, "environment", "the curtains sway softly under warm daylight matching the starting frame")),
-    talk ? h("details", { class: "shot-talk", open: !!sc.video_shot?.speaker || null },
+    Array.isArray(sc.video_shot?.beats) && sc.video_shot.beats.length ? renderBeats(sb, sc, i, edit) :
+      h("div", {}, h("button", { class: "btn sm ghost", title: "Chia clip thành nhiều tiểu cảnh: cảnh trung rồi cận từng người nói, mỗi tiểu cảnh một mốc giây",
+        onclick: () => {
+          const v = shot(), s = v.speaker;
+          v.beats = [{ shot: "medium shot", subject: (s?.position ? s.position + ", " : "") + (s?.visual_tag || ""), action: v.action || "" }];
+          if (s && normLine(s.line)) v.beats.push({ shot: "close-up", subject: (s.position ? s.position + ", " : "") + (s.visual_tag || ""),
+            speaker: s.visual_tag || "", line: s.line, voice_style: s.voice_style || "", gaze: s.gaze || "", ...(s.character ? { character: s.character } : {}) });
+          delete v.speaker; delete v.listeners; edit(); renderMain();
+        } }, icon("plus"), "Chia thành tiểu cảnh")),
+    sc.video_shot?.beats?.length ? null : talk ? h("details", { class: "shot-talk", open: !!sc.video_shot?.speaker || null },
       h("summary", {}, "Người nói (tuỳ chọn) — một người, một câu ≤ 12 từ"),
       h("div", { class: "stack tight" },
         h("div", { class: "grid2" },

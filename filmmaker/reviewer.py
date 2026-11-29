@@ -114,6 +114,9 @@ STORYBOARD_SYSTEM = COMMON + """
 You are the storyboard reviewer. Check the whole storyboard BEFORE any picture is made:
 - Story: s01 shows conflict or emotion in its first 2 seconds (REVISE a calm establishing opening), clear progression, an emotional payoff at the end; each scene moves the story.
 - Each scene is ONE continuous shot doable in its duration: one main action, no cuts, no time jumps, no montage inside a clip.
+  Exception: a basic-film scene with `video_shot.beats` is told in timed parts that cut between angles of the SAME
+  moment and place (a two-shot, then a close-up of each speaker): that is intended; check instead that each part
+  with a line shows its speaker up close and that the lines fit the clip.
 - Continuity between scenes: same outfits, places, time of day, props, unless the story changes them on purpose.
 - Prompts are concrete (who, does what, where, lighting) and avoid what Veo does badly: readable text, signs,
   screens with words, many people with precise hand actions, fast complex choreography, morphing objects.
@@ -409,6 +412,8 @@ def spoken_words(scene) -> list[str]:
     shot = getattr(scene, "video_shot", None)
     if shot is not None and shot.speaker is not None and shot.speaker.line:
         out.append(shot.speaker.line)
+    if shot is not None:
+        out += [b.line for b in shot.beats or [] if (b.line or "").strip()]
     if getattr(scene, "narration", None):
         out.append(scene.narration)
     return out
@@ -437,6 +442,13 @@ def _lock_dialogue(fix: SceneFix, scene) -> SceneFix:
     new_shot = getattr(fix, "video_shot", None)
     if new_shot is not None and new_shot.speaker is not None and old_sp is not None:
         new_shot.speaker.line = old_sp.line
+    old_beats = scene.video_shot.beats if scene is not None and scene.video_shot is not None else None
+    if new_shot is not None and old_beats:  # timed parts: same lines, same order (the framing may change)
+        if new_shot.beats and len(new_shot.beats) == len(old_beats):
+            for nb, ob in zip(new_shot.beats, old_beats):
+                nb.line, nb.speaker, nb.character = ob.line, ob.speaker, ob.character
+        else:
+            new_shot.beats = [b.model_copy() for b in old_beats]
     return fix
 
 

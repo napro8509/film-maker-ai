@@ -960,9 +960,9 @@ def scene_lines(sb: Storyboard, s: Scene) -> list[tuple[str, str, str]]:
     if sb.dialogue_language == NO_DIALOGUE:
         return []
     if sb.basic:
-        sp = s.video_shot.speaker if s.video_shot is not None else None
-        if sb.audio == "dialogue" and sp and sp.line.strip():
-            return [(sp.visual_tag or "the speaker", sp.line.strip(), sp.voice_style or "")]
+        said = s.video_shot.spoken() if s.video_shot is not None else []
+        if sb.audio == "dialogue" and said:
+            return [(who or "the speaker", line, style or "") for who, line, style, _ in said]
         if sb.audio == "voiceover" and s.narration and s.narration.strip():
             return [("a narrator voice-over (not a character on screen; nobody on screen moves the lips)",
                      s.narration.strip(), "")]

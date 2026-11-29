@@ -63,14 +63,18 @@ def subtitle_paths(output: Path) -> dict[str, Path]:
 
 
 def write_subtitle_tracks(sb: Storyboard, timed: list[tuple[str, float, float]], output: Path,
-                          log=print) -> dict[str, Path]:
+                          log=print, split=None) -> dict[str, Path]:
     """timed = [(scene id, start, end)]. Writes final.<code>.srt for vi / th / en plus final.srt (the primary
-    language, as before) and returns {code: path} of the tracks written; stale files are removed."""
+    language, as before) and returns {code: path} of the tracks written; stale files are removed.
+    `split(scene id, start, end, text)` -> [(start, end, text)] times each line of a scene told in parts."""
     scenes = {s.id: s for s in sb.scenes}
     written: dict[str, Path] = {}
     for code, path in subtitle_paths(output).items():
-        entries = [(a, b, line) for sid, a, b in timed
-                   if sid in scenes and (line := sb.subtitle_line(scenes[sid], code))]
+        entries = []
+        for sid, a, b in timed:
+            line = sb.subtitle_line(scenes[sid], code) if sid in scenes else None
+            if line:
+                entries += split(sid, a, b, line) if split else [(a, b, line)]
         if entries:
             write_srt(entries, path)
             written[code] = path

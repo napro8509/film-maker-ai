@@ -276,6 +276,31 @@ def auto_plan(sb: Storyboard, infos: dict[str, ClipInfo], order: list[str]) -> E
 
 
 SPEECH_PAD = 0.3  # seconds kept after the last word (and before the first, when it fits)
+# Cut to the line (scenes with dialogue, rules and AI plans): measured on 60 clips of 6 Thai films, 45% of a Veo
+# clip and 68% of a Muse clip had no words (Muse waited ~3.4 s before speaking), and the edit only cut ~0.4 s, so
+# the actors were seen inventing gestures. The kept part runs from just before the first word to a held reaction.
+LINE_LEAD = 0.4  # kept before the first word (whisper often puts the start early, so this errs on the safe side)
+LINE_HOLD = 1.0  # reaction kept after the last word
+LINE_MIN_GAP = 0.6  # a start is only cut when the silence before the line is at least this long
+LINE_MIN_KEEP = 2.5  # a clip cut to its line is never shorter than this
+
+
+def line_trims(d: float, speech: list[float] | None) -> tuple[float, float] | None:
+    """(trim_start, trim_end) that keep a `d`-second clip from just before its line to a short held reaction after
+    it, never under LINE_MIN_KEEP; None when no speech was located."""
+    if not speech or len(speech) != 2:
+        return None
+    a, b = max(0.0, float(speech[0])), min(d, float(speech[1]))
+    if b <= a:
+        return None
+    ts = a - LINE_LEAD if a - LINE_LEAD >= LINE_MIN_GAP else 0.0
+    end = min(d, b + LINE_HOLD)
+    short = LINE_MIN_KEEP - (end - ts)
+    if short > 0:  # too short: hold the reaction longer, then give back some of the start
+        grow = min(short, d - end)
+        end += grow
+        ts = max(0.0, ts - (short - grow))
+    return round(ts, 3), round(max(0.0, d - end), 3)
 
 
 def keep_speech(ts: float, want: float, d: float, speech: list[float] | None) -> float:
@@ -329,9 +354,16 @@ def sanitize(plan: EditPlan, infos: dict[str, ClipInfo], order: list[str],
             want = max(MIN_KEEP, want)
             ts = keep_speech(float(c.trim_start or 0), want, d, infos[sid].speech)
             te = d - ts - want
-        elif ts + te > room:  # too much trimmed: scale both down
-            k = max(0.0, room) / (ts + te) if ts + te else 0
-            ts, te = ts * k, te * k
+        else:
+            cut = line_trims(d, infos[sid].speech) if plan.source != "manual" else None
+            if cut:  # a scene with a line: the plan's trims, at least down to the line, never into it
+                a, b = infos[sid].speech
+                ts = min(max(ts, cut[0]), max(0.0, a - 0.1))
+                te = min(max(te, cut[1]), max(0.0, d - b - 0.2))
+                room = d - min(d, LINE_MIN_KEEP)
+            if ts + te > room:  # too much trimmed: scale both down
+                k = max(0.0, room) / (ts + te) if ts + te else 0
+                ts, te = ts * k, te * k
         vol = max(0.0, min(2.0, float(c.volume if c.volume is not None else 1.0)))
         keep = d - ts - te
         sounds = []
@@ -420,8 +452,49 @@ def subtitle_entries(sb: Storyboard, plan: EditPlan, infos: dict[str, ClipInfo],
     """Timed lines of one track (default: the primary language)."""
     code = code or sb.primary_subtitle_code()
     scenes = {s.id: s for s in sb.scenes}
-    return [(a, b, line) for sid, a, b in subtitle_times(plan, infos)
-            if sid in scenes and (line := sb.subtitle_line(scenes[sid], code))]
+    split = line_splitter(sb, plan, infos)
+    out: list[tuple[float, float, str]] = []
+    for sid, a, b in subtitle_times(plan, infos):
+        line = sb.subtitle_line(scenes[sid], code) if sid in scenes else None
+        if line:
+            out += split(sid, a, b, line)
+    return out
+
+
+def line_splitter(sb: Storyboard, plan: EditPlan, infos: dict[str, ClipInfo]):
+    """split(scene id, start, end, text) -> [(start, end, text)]: a scene told in timed parts shows each line
+    under its own part; any other scene keeps one row."""
+    scenes = {s.id: s for s in sb.scenes}
+    trims = {c.id: c.trim_start for c in plan.clips}
+    starts = {sid: start for sid, start, _ in timeline(plan, infos)[0]}
+
+    def split(sid: str, a: float, b: float, line: str) -> list[tuple[float, float, str]]:
+        parts = [x.strip() for x in line.split("\n") if x.strip()]
+        windows = _beat_windows(scenes[sid], infos[sid].duration) if sid in scenes and sid in infos else []
+        if len(parts) > 1 and len(windows) == len(parts):
+            off = starts.get(sid, a) - trims.get(sid, 0.0)
+            rows = []
+            for (x, y), text in zip(windows, parts):
+                x, y = max(a, off + x), min(b, off + y)
+                if y - x > 0.3:
+                    rows.append((round(x, 3), round(y, 3), text))
+            if len(rows) == len(parts):
+                return rows
+        return [(a, b, " ".join(parts))]
+
+    return split
+
+
+def _beat_windows(scene, clip_seconds: float) -> list[tuple[float, float]]:
+    """Clip-time windows of the parts that say a line (timed parts only; [] otherwise)."""
+    shot = getattr(scene, "video_shot", None)
+    if shot is None or not shot.beats:
+        return []
+    from .i2v_prompt import beat_times
+
+    total = scene.duration or round(clip_seconds)
+    k = clip_seconds / total if total else 1.0  # the clip may be a little shorter / longer than asked
+    return [(a * k, z * k) for b, (a, z) in zip(shot.beats, beat_times(shot.beats, total)) if b.says()]
 
 
 # --- render -------------------------------------------------------------------
@@ -505,7 +578,8 @@ def render(sb: Storyboard, clips: list[tuple[str, Path]], plan: EditPlan, infos:
     width, height = (1920, 1080) if sb.aspect == "16:9" else (1080, 1920)
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    tracks = write_subtitle_tracks(sb, subtitle_times(plan, infos), output, log=log)
+    tracks = write_subtitle_tracks(sb, subtitle_times(plan, infos), output, log=log,
+                                   split=line_splitter(sb, plan, infos))
     burn = burn_track(sb, tracks, burn_language) if burn_subtitles else None
 
     cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
@@ -547,6 +621,8 @@ Decide, for every scene, in film order:
   (lead_black, tail_black, lead_freeze, tail_freeze, tail_silence) and the suggested trims. Never cut into
   speech or the key action; keep at least ~2.5 s of every clip. AI clips often end with a frozen or drifting
   last second: trimming 0.3-1.0 s from the end is common. 0 is fine when the clip is clean.
+  A scene with "speech heard a-b s" is cut to its line automatically (from just before a to about 1 s after b,
+  at least 2.5 s): the program does that part, so leave its trims at what the picture needs on top of it.
 - volume: usually 1.0 (loudness is evened out automatically). Lower (0.6-0.8) a clip whose sound would fight
   the music or the next scene; raise only if a key line is too quiet.
 
@@ -770,8 +846,12 @@ def make_plan(sb: Storyboard, clips: list[tuple[str, Path]], out_dir: Path, *, e
     log(f"Phân tích {len(clips)} clip…")
     from .qc import scene_lines
 
-    talk = {s.id for s in sb.scenes if s.screen_time and scene_lines(sb, s)}
+    talk = {s.id for s in sb.scenes if scene_lines(sb, s)}  # every scene with a line is cut to it
     infos = analyze(clips, cache=out_dir / "edit_analysis.json", log=log, speech_for=talk)
+    for s in sb.scenes:  # timed parts open on a planned silent set-up: only the tail is cut to the line
+        i = infos.get(s.id)
+        if i is not None and i.speech and s.video_shot is not None and s.video_shot.beats:
+            infos[s.id] = i.model_copy(update={"speech": [0.0, i.speech[1]]})
     saved = None if replan else load_plan(out_dir)
     can_ai = engine == "ai" or (engine == "auto" and ai_available)
     if saved and capcut and pro and can_ai and not saved.pro and saved.source != "manual":

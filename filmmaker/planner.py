@@ -26,6 +26,7 @@ _DEFAULT = object()
 
 SYSTEM = """You are a film director writing shot lists for Google Flow (Veo video model).
 Each scene becomes ONE short clip (4-8 seconds). Rules:
+- Size each clip to what happens in it: a scene with a spoken line gets the shortest allowed duration that holds the line plus about 2 seconds (a short line: 4, a normal one: 6); the line is said at the start and the clip ends on the reaction, so a long clip with a short line leaves seconds where the actors invent odd gestures. Use 8 only for a long line or real action around it.
 - Write every `prompt` and `image_prompt` in English (Veo understands English best), even if the idea is in another language.
 - `prompt` = one clear action (who does what), plus sound if useful. No scene cuts inside one clip.
 - Prefer mode "keyframe": `image_prompt` describes the opening frame as a still photo (subject, setting, who stands where); `prompt` describes the action from that frame.
@@ -412,6 +413,11 @@ def vietnamese_without_marks(sb: Storyboard) -> dict[str, str]:
             total += 1
             if _plain_vietnamese(sp.line):
                 out[f"{sc.id}.speaker"] = sp.line
+        for i, b in enumerate(sc.video_shot.beats or [] if sc.video_shot is not None else []):
+            if viet_lines and b.line.strip():
+                total += 1
+                if _plain_vietnamese(b.line):
+                    out[f"{sc.id}.beat.{i}"] = b.line
         if viet_subs and sc.narration and sc.narration.strip():
             total += 1
             if _plain_vietnamese(sc.narration):
@@ -464,6 +470,10 @@ def fix_vietnamese_diacritics(sb: Storyboard, *, backend: str, api_key: str | No
                 sc.narration = text
             elif part == "speaker" and sc.video_shot is not None and sc.video_shot.speaker:
                 sc.video_shot.speaker.line = text
+            elif part.startswith("beat.") and sc.video_shot is not None and sc.video_shot.beats:
+                i = int(part.split(".")[1])
+                if i < len(sc.video_shot.beats):
+                    sc.video_shot.beats[i].line = text
             elif part == "vi" and sc.subtitles:
                 sc.subtitles.vi = text
             elif part.startswith("line.") and sc.dialogue:
@@ -597,13 +607,21 @@ def translate_subtitles(sb: Storyboard, *, backend: str = "auto", api_key: str |
         return {}
     scenes = {s.id: s for s in sb.scenes}
     model = effective_ai_model(ai_model or sb.ai_model)
-    got = _translate_items({sid: scenes[sid].narration.strip() for sid in missing},
-                           backend=backend, api_key=api_key, timeout=timeout,
+    # a scene with several speakers has one narration row per line: each row is translated on its own
+    rows = {sid: [x.strip() for x in scenes[sid].narration.split("\n") if x.strip()] for sid in missing}
+    items = {(sid if len(r) == 1 else f"{sid}#{n}"): x for sid, r in rows.items() for n, x in enumerate(r)}
+    got = _translate_items(items, backend=backend, api_key=api_key, timeout=timeout,
                            ai_model=model, gemini_api_key=gemini_api_key)
     added: dict[str, dict[str, str]] = {}
     for sid, codes in missing.items():
-        it = got.get(sid) or {}
-        new = {c: v for c in codes if (v := " ".join(str(it.get(c) or "").split()))}
+        if len(rows[sid]) > 1:
+            parts = [got.get(f"{sid}#{n}") or {} for n in range(len(rows[sid]))]
+            it = {c: "\n".join(" ".join(str(p.get(c) or "").split()) for p in parts)
+                  for c in codes if all(" ".join(str(p.get(c) or "").split()) for p in parts)}
+            new = dict(it)
+        else:
+            it = got.get(sid) or {}
+            new = {c: v for c in codes if (v := " ".join(str(it.get(c) or "").split()))}
         if not new:
             continue
         sc = scenes[sid]

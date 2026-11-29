@@ -17,7 +17,7 @@ from . import ai
 from . import durations as durations_mod
 from . import formats, i2v_prompt, model_meta, planner, rules
 from .ai import GEMINI_PRO, clean_ai_model
-from .i2v_prompt import Listener, Speaker, VideoShot
+from .i2v_prompt import Beat, Listener, Speaker, VideoShot
 from .storyboard import NO_DIALOGUE, NO_SUBTITLES, Storyboard, Thumbnail, clean_language
 
 SYSTEM = """You write the shot list of a film made with AI in two steps per scene: first a still picture is
@@ -59,7 +59,25 @@ templates, so write each field as a plain phrase. Rules:
   `visual_tag`, `voice_style` (tone, pace), `line` = ONE short sentence of at most 12 words with no quotation marks
   and no apostrophes (write "do not", not "don't"), `action` = one small delivery gesture ("leans forward
   slightly"), `character` = the speaker's exact character name (never shown to the video model; it picks the
-  voice). Only one speaker per scene; a back-and-forth goes over several scenes.
+  voice). With `speaker` a scene has one speaker; a back-and-forth inside one scene uses `beats` (below).
+- `beats` = TIMED PARTS (use them for most scenes, above all every exchange of lines): 2-4 parts of the SAME
+  moment and place that cut between angles, instead of one long take where people idle. Part 1 is usually a
+  medium shot or two-shot that shows everyone who appears later (it is the starting picture: `image_prompt`
+  shows exactly that framing); the next parts are close-ups or medium close-ups of ONE person. Each part:
+  `shot`, `subject` ([frame position + visual tag]), one `action`; a part with words also has `speaker` (the
+  subject's visual tag), `line` (one sentence, at most 12 words), `voice_style`, `gaze` (toward the partner,
+  frame coordinates) and `character` (exact name). Only the person the part shows up close speaks in it, one
+  line per part. In a part that shows several people, `action` starts with who acts ("the old man sets down his
+  cup"); use the same visual tag for a person in every part. Example, a father and son at a table: part 1 two-shot, the father sets down his cup; part 2
+  close-up of the father, frame left, saying his line, gaze frame right; part 3 close-up of the son, frame right,
+  answering, gaze frame left.
+- Fit the parts to the clip (at most 8 seconds): a line takes about one second per 2.6 words (Thai: per 7.5
+  characters) plus 0.7 s, a silent part about 1.5 s. So one clip holds at most 2-3 short lines: [a silent set-up
+  part] + 2 lines, or 3 lines without a set-up. The program sets the exact seconds of each part.
+- Mix framings over the film (medium, close-up, over-the-shoulder; a wide shot only as a short first part with a
+  clear action). Never a scene that is only a wide shot without words: the audience must always see what is
+  happening (a face reacting, a hand on the object that matters) and who it is about.
+- With `beats`, `camera` / `action` are a short summary of part 1 and `speaker` / `listeners` stay empty.
 - The speaker's `visual_tag` must differ clearly from every listener's (clothing colour, hair, age): two people
   described alike get each other's lines.
 - EYELINE LOCK for every scene with a `speaker` (video models otherwise turn the speaker to stare into the lens
@@ -139,6 +157,8 @@ class BasicScene(BaseModel):
     audio: str = Field(default="", description="Ambient room tone + SFX tied to the movement. No music.")
     speaker: Speaker | None = Field(default=None, description="Only when someone on screen speaks.")
     listeners: list[Listener] | None = Field(default=None, description="Everyone else visible while someone speaks.")
+    beats: list[Beat] | None = Field(default=None, description="2-4 timed parts of the clip (several framings and "
+                                     "speakers); then `speaker` / `listeners` stay empty.")
     narration: str | None = Field(default=None, description="Subtitle / caption / narrator line, at most 12 words.")
 
 
@@ -190,8 +210,9 @@ def _to_storyboard(draft: dict, *, fmt: str, audio: str, visual: str, style: str
         shot = _shot(sc, audio)
         narration = " ".join(str(sc.get("narration") or "").split()) if text else ""
         if audio == "dialogue":  # the subtitle is the spoken line, nothing else (Storyboard enforces it too)
-            narration = " ".join(str(shot.speaker.line or "").split()) if shot.speaker else ""
-        summary = i2v_prompt.clean_text(shot.action or (shot.speaker.action if shot.speaker else "")) or "."
+            narration = "\n".join(" ".join(x[1].split()) for x in shot.spoken())
+        summary = i2v_prompt.clean_text(shot.action or (shot.speaker.action if shot.speaker else "")
+                                        or " ".join(b.action for b in shot.beats or [])) or "."
         data["scenes"].append({"id": f"s{i:02d}", "mode": "keyframe",
                                **({"location": sc["location"]} if isinstance(sc.get("location"), str) else {}),
                                "image_prompt": i2v_prompt.strip_technical(sc.get("image_prompt")),
@@ -209,12 +230,91 @@ def _to_storyboard(draft: dict, *, fmt: str, audio: str, visual: str, style: str
 def _shot(sc: dict, audio: str) -> VideoShot:
     """The scene's video fields as a VideoShot; a speaker / listeners only where the sound allows speech."""
     speaks = audio == "dialogue"
+    beats = sc.get("beats") if isinstance(sc.get("beats"), list) and sc.get("beats") else None
+    if beats and not speaks:  # a silent film keeps the framings, without words
+        beats = [{**b, "line": "", "speaker": ""} if isinstance(b, dict) else b for b in beats]
     return VideoShot.model_validate({
         "camera": sc.get("camera") or "", "action": sc.get("action") or "",
         "environment": sc.get("environment") or "", "audio": sc.get("audio") or "",
-        "speaker": sc.get("speaker") if speaks else None,
-        "listeners": sc.get("listeners") if speaks and sc.get("speaker") else None,
+        "speaker": sc.get("speaker") if speaks and not beats else None,
+        "listeners": sc.get("listeners") if speaks and sc.get("speaker") and not beats else None,
+        "beats": beats,
     })
+
+
+MAX_CLIP = 8  # seconds: the longest clip every video model makes (Veo Lite 4/6/8; Muse makes 10)
+CLOSE_SHOTS = re.compile(r"(?i)close[- ]?up|over[- ]the[- ]shoulder|\bots\b|single|medium close")
+
+
+def _speaker_side(subject: str, speaker: str, gaze: str) -> str:
+    """Frame side of `speaker` inside a several-person subject ('frame left X, frame right Y'), else from the gaze."""
+    tag = speaker.strip().lower()
+    for part in re.split(r",|;|\band\b", subject or ""):
+        if tag and tag in part.lower() and i2v_prompt.frame_side(part):
+            return i2v_prompt.frame_side(part)
+    looks = i2v_prompt.frame_side(gaze)
+    return {"left": "right", "right": "left"}.get(looks, "center")
+
+
+def split_wide_lines(beats: list) -> list:
+    """A line said in a wide / medium / two-shot part becomes that part without words, then a close-up of the
+    speaker saying it: the planner keeps writing lines into the opening two-shot, and a second rewrite request
+    repeats the same thing (batch 28/11)."""
+    out: list = []
+    for b in beats or []:
+        if not isinstance(b, dict):
+            out.append(b)
+            continue
+        line, who = str(b.get("line") or "").strip(), str(b.get("speaker") or "").strip()
+        if not line or not who or CLOSE_SHOTS.search(str(b.get("shot") or "")):
+            out.append(b)
+            continue
+        out.append({**b, "speaker": "", "line": "", "voice_style": "", "character": None})
+        side = _speaker_side(str(b.get("subject") or ""), who, str(b.get("gaze") or ""))
+        out.append({"shot": "close-up", "subject": f"frame {side}, {who}", "action": "", "speaker": who,
+                    "line": line, "voice_style": b.get("voice_style") or "", "gaze": b.get("gaze") or "",
+                    "character": b.get("character")})
+    return out
+
+
+def _split_draft_lines(draft: dict) -> dict:
+    for sc in draft.get("scenes") or []:
+        if isinstance(sc, dict) and isinstance(sc.get("beats"), list):
+            sc["beats"] = split_wide_lines(sc["beats"])
+    return draft
+
+
+def beat_problems(shot: VideoShot, names: list[str]) -> list[str]:
+    """Rule problems of a scene told in timed parts."""
+    bad: list[str] = []
+    beats = shot.beats or []
+    if len(beats) > 4:
+        bad.append(f"{len(beats)} timed parts: use at most 4")
+    need = i2v_prompt.beats_need(beats)
+    if need > MAX_CLIP + 0.25:
+        bad.append(f"the parts need about {need:.1f} s but a clip lasts at most {MAX_CLIP} s: drop a silent part or "
+                   "move a line to the next scene")
+    for n, b in enumerate(beats, 1):
+        line = b.says()
+        if line and i2v_prompt.word_count(line) > i2v_prompt.MAX_WORDS:
+            bad.append(f"part {n}: the line has more than {i2v_prompt.MAX_WORDS} words: shorten it")
+        if (b.line or "").strip() and not i2v_prompt.clean_text(b.speaker):
+            bad.append(f"part {n}: a line without `speaker` (the visual tag of who says it)")
+        if line and not CLOSE_SHOTS.search(b.shot or ""):
+            bad.append(f"part {n}: a part with a line must be a close-up, medium close-up or over-the-shoulder of "
+                       "the speaker (one visible mouth)")
+        if not i2v_prompt.frame_side(b.subject):
+            bad.append(f"part {n}: `subject` must start with the frame position (frame left / right / center)")
+        blob = f"{b.subject} {b.action} {b.speaker} {b.gaze}"
+        used = [x for x in names if x.strip() and re.search(rf"\b{re.escape(x.strip())}\b", blob, re.IGNORECASE)]
+        if used:
+            bad.append(f"part {n} uses the name(s) {', '.join(used)}: use position + visual tag instead")
+        several = len(re.findall(r"(?i)\b(?:left|right|cent(?:er|re))\b", b.subject or "")) > 1
+        if several and (b.action or "").strip() and not i2v_prompt._HAS_ACTOR.match(i2v_prompt.clean_text(b.action)):
+            bad.append(f"part {n} shows several people: start `action` with who acts (their visual tag)")
+        if re.search(r"(?i)\bwide\b|\bestablishing\b", b.shot or "") and (n > 1 or not (b.action or "").strip()):
+            bad.append(f"part {n}: a wide shot only as a short first part with a clear action")
+    return bad
 
 
 def problems(draft: dict, audio: str) -> dict[str, list[str]]:
@@ -225,6 +325,17 @@ def problems(draft: dict, audio: str) -> dict[str, list[str]]:
         if not isinstance(sc, dict):
             continue
         shot, bad = _shot(sc, audio), []
+        if shot.beats:
+            bad = beat_problems(shot, names)
+            narration = i2v_prompt.clean_line(sc.get("narration"))
+            if audio != "dialogue" and formats.has_text(audio) and narration and i2v_prompt.word_count(narration) > i2v_prompt.MAX_WORDS:
+                bad.append(f"`narration` has more than {i2v_prompt.MAX_WORDS} words: shorten it")
+            if re.search(VOICE_SOUNDS, shot.audio) and shot.spoken():
+                bad.append("`audio` of a dialogue scene has voice sounds from others (gasp, giggle, laugh): keep only "
+                           "room tone and object sounds")
+            if bad:
+                out[str(sc.get("id"))] = bad
+            continue
         if audio == "dialogue" and shot.speaker and i2v_prompt.word_count(i2v_prompt.clean_line(shot.speaker.line)) > i2v_prompt.MAX_WORDS:
             bad.append(f"the spoken line has more than {i2v_prompt.MAX_WORDS} words: shorten it")
         narration = i2v_prompt.clean_line(sc.get("narration"))
@@ -273,6 +384,7 @@ def problems(draft: dict, audio: str) -> dict[str, list[str]]:
             out[str(sc.get("id"))] = bad
     if audio == "dialogue":
         shots = [(str(sc.get("id")), _shot(sc, audio)) for sc in draft.get("scenes") or [] if isinstance(sc, dict)]
+        shots = [(sid, sh) for sid, sh in shots if not sh.beats]
         for sid, why in i2v_prompt.axis_breaks(shots).items():
             out.setdefault(sid, []).append(f"180-degree axis broken: {why}")
     return out
@@ -347,7 +459,7 @@ def plan_basic(idea: str, *, fmt: str, audio: str = "silent", visual: str = "rea
         draft = planner._draft_in_parts(draft_fn, base, scenes, log)
     draft["scenes"] = [{**sc, "id": f"s{i:02d}"} for i, sc in
                        enumerate([x for x in draft.get("scenes") or [] if isinstance(x, dict)], 1)]
-    draft = _repair(draft, draft_fn, audio, base, log)
+    draft = _split_draft_lines(_repair(_split_draft_lines(draft), draft_fn, audio, base, log))
     sb = _to_storyboard(draft, fmt=fmt, audio=audio, visual=visual, style=style, genres=genres, aspect=aspect,
                         language=language)
     if chosen_model == GEMINI_PRO:

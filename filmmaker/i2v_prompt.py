@@ -22,7 +22,7 @@ import re
 from pydantic import BaseModel, Field, field_validator
 
 from .rules import (  # noqa: F401  (re-exported as i2v_prompt.<NAME>)
-    CLOSING, DEFAULT_SOUND, MAX_WORDS, NO_TEXT_IMAGE, NO_TEXT_POSITIVE, NO_TEXT_SHORT, ONE_SPEAKER_RULE, SILENT_BINDING,
+    CLOSING, DEFAULT_SOUND, DIALOGUE_PACING, MAX_WORDS, NO_TEXT_IMAGE, NO_TEXT_POSITIVE, NO_TEXT_SHORT, ONE_SPEAKER_RULE, SILENT_BINDING,
 )
 
 # Review 2: the start frame already holds the place and the light; "... matching the starting frame" only dilutes.
@@ -127,6 +127,89 @@ class Listener(BaseModel):
                                "gentle closed-mouth smile'. The lip lock is added by the tool.")
 
 
+SHOT_SIZES = ("extreme close-up", "close-up", "medium close-up", "medium shot", "over-the-shoulder", "two-shot",
+              "wide shot")
+
+
+class Beat(BaseModel):
+    """One timed part of a clip (a "tiểu cảnh"): its own framing, who it shows, what they do and, at most, one line.
+    The program sets the seconds from the lines' length (`beat_times`)."""
+    shot: str = Field(description="Framing of this part: 'close-up', 'medium close-up', 'medium shot', "
+                      "'over-the-shoulder' (from behind the listener), 'two-shot' or 'wide shot', optionally with "
+                      "one slow move ('slow push-in'). A part with a line is a close-up / medium close-up / "
+                      "over-the-shoulder of the speaker.")
+    subject: str = Field(description="[frame position + visual tag] of who this part shows, e.g. 'frame left, the "
+                         "old man in the plaid shirt'. Never a name.")
+    action: str = Field(default="", description="1 observable physical beat, present tense ('lowers his gaze', "
+                        "'sets the bowl down'); no feelings, no names.")
+    speaker: str = Field(default="", description="Visual tag of who speaks in this part (the person the shot shows), "
+                         "empty when nobody speaks.")
+    line: str = Field(default="", description="The words said in this part: ONE short sentence of at most 12 "
+                      "words, no quotation marks, no apostrophes. Empty for a silent part.")
+    voice_style: str = Field(default="", description="Tone and pace of the line, e.g. 'warm, slow'.")
+    gaze: str = Field(default="", description="Where the speaker looks in frame coordinates ('frame right', "
+                      "'off-screen left'), toward the partner.")
+    character: str | None = Field(default=None, description="Exact character name of the speaker (never sent to the "
+                                  "video model; it picks the voice and the subtitle).")
+
+    def says(self) -> str:
+        return clean_line(self.line) if clean_text(self.speaker or self.subject) else ""
+
+
+BEAT_PAD = 0.7  # seconds around a line inside its part (start + held reaction)
+BEAT_SILENT = 1.5  # a silent part (an establishing look, a reaction, a gesture)
+BEAT_MIN = 1.0
+
+
+def beat_need(beat: Beat) -> float:
+    """Seconds a part needs: its line at a natural pace plus a short pad, or a fixed short time when silent."""
+    from .durations import speech_seconds
+
+    line = beat.says()
+    return max(BEAT_MIN, speech_seconds(line) + BEAT_PAD) if line else BEAT_SILENT
+
+
+def beats_need(beats: list[Beat] | None) -> float:
+    return sum(beat_need(b) for b in beats or [])
+
+
+def beat_times(beats: list[Beat], duration: float) -> list[tuple[int, int]]:
+    """Whole-second [start, end) of every part in a `duration`-second clip. Parts get what they need; spare
+    seconds go to the parts with a line (the speaker holds the reaction), else to every part; a clip too short is
+    shared out in proportion. Every part keeps at least one second."""
+    if not beats:
+        return []
+    total = max(len(beats), int(round(duration)))
+    need = [beat_need(b) for b in beats]
+    talk = [i for i, b in enumerate(beats) if b.says()]
+    spare = total - sum(need)
+    if spare > 0:
+        for i in talk or range(len(beats)):
+            need[i] += spare / len(talk or beats)
+    else:
+        # too tight: the lines lose their pad first (a quick reply is fine), then everything shrinks alike
+        pads = {i: min(BEAT_PAD, need[i] - BEAT_MIN) for i in talk}
+        room = sum(max(0.0, p) for p in pads.values())
+        take = min(-spare, room)
+        for i, p in pads.items():
+            if room > 0:
+                need[i] -= take * max(0.0, p) / room
+        if sum(need) > total:
+            k = total / sum(need)
+            need = [x * k for x in need]
+    out, t, acc = [], 0, 0.0
+    for i, x in enumerate(need):
+        acc += x
+        end = total if i == len(need) - 1 else max(t + 1, min(total - (len(need) - 1 - i), int(acc + 0.5)))
+        out.append((t, end))
+        t = end
+    return out
+
+
+def _ts(sec: int) -> str:
+    return f"00:{sec:02d}"
+
+
 class VideoShot(BaseModel):
     """The parts of one image-to-video prompt (basic formats)."""
     camera: str = Field(default="", description="Shot size, depth of field, ONE continuous camera move and the ending "
@@ -138,6 +221,28 @@ class VideoShot(BaseModel):
     audio: str = Field(default="", description="Ambient room tone and SFX tied to the movement. No music.")
     speaker: Speaker | None = Field(default=None, description="Only when someone on screen speaks.")
     listeners: list[Listener] | None = Field(default=None, description="Everyone else visible while someone speaks.")
+    beats: list[Beat] | None = Field(default=None, description="Timed parts of the clip (several framings and "
+                                     "speakers in one clip); when set they replace camera / action / speaker.")
+
+    @field_validator("beats", mode="before")
+    @classmethod
+    def _blank_beats(cls, v: object) -> object:
+        if isinstance(v, list):
+            v = [x for x in v if not (isinstance(x, dict) and not str(x.get("subject") or x.get("action") or
+                                                                     x.get("line") or "").strip())]
+            return v or None
+        return v
+
+    def spoken(self) -> list[tuple[str, str, str, str | None]]:
+        """(visual tag of who speaks, line, voice style, character name) in the order said: the parts' lines, or
+        the one speaker's."""
+        if self.beats:
+            return [(_tag(b.speaker or b.subject), " ".join(b.line.split()), clean_text(b.voice_style), b.character)
+                    for b in self.beats if b.says()]
+        sp = self.speaker
+        if sp is not None and clean_line(sp.line):
+            return [(_tag(sp.visual_tag), " ".join(sp.line.split()), clean_text(sp.voice_style), sp.character)]
+        return []
 
     @field_validator("listeners", mode="before")
     @classmethod
@@ -155,7 +260,7 @@ class VideoShot(BaseModel):
         return v
 
     def is_empty(self) -> bool:
-        return not (self.camera.strip() or self.action.strip() or self.speaker)
+        return not (self.camera.strip() or self.action.strip() or self.speaker or self.beats)
 
 
 def _sentence(text: str) -> str:
@@ -328,6 +433,14 @@ BODY_RELATIVE = re.compile(r"(?i)\b(?:to|toward|towards|at|on)\s+(?:his|her|thei
 def first_frame_staging(shot: VideoShot, facing: str = "profile") -> str:
     """Eyeline guide, I2V first frame: the speaker already turned in profile toward the partner, every mouth closed
     ('' when the scene has no speaker). facing="camera": the speaker is the main face, turned toward the viewpoint."""
+    if shot.beats:  # the opening frame is the first part; the later close-ups need large, distinct faces to copy
+        first = shot.beats[0]
+        if (len(re.findall(r"(?i)\b(?:left|right|cent(?:er|re))\b", first.subject or "")) > 1
+                or re.search(r"(?i)two[- ]shot|group|\band\b", f"{first.shot} {first.subject}")):
+            return ("Framing: a medium two-shot close to the camera, everyone seen from the waist up and filling "
+                    "the frame, faces large, sharp and easy to tell apart (not a wide street view); every mouth "
+                    "closed.")
+        return "Framing: close to the camera, the face large and sharp; mouth closed."
     sp = shot.speaker
     if not sp or not clean_line(sp.line):
         return ""
@@ -382,7 +495,7 @@ def _audio_line(sound: str, opts: dict | None = None) -> str:
 SHOT_DEFAULTS: dict[str, bool | str] = {"no_text": "short", "facing": "profile", "locked_camera": True,
                                         "lens_words": True, "listener_silent": True, "closed_smile": True,
                                         "lip_lock": True, "default_sound": True, "closing": True,
-                                        "timed_beats": False, "duration": 8}
+                                        "timed_beats": False, "dialogue_pacing": False, "duration": 8}
 
 
 def _opts(opts: dict | None) -> dict:
@@ -541,10 +654,15 @@ def assemble(shot: VideoShot, *, audio_mode: str | None, language: str | None, n
     sound = clean_text(shot.audio).rstrip(" .")
     lang = f" in {language}" if language else ""
     sp = shot.speaker
+    if shot.beats:
+        return safe(_beats(shot, audio_mode=audio_mode, language=language, env=env, sound=sound, opts=o,
+                           no_text=no_text))
     if audio_mode == "dialogue" and sp and clean_line(sp.line):
         text = _dialogue(shot, sp, language=language, env=env, sound=sound, opts=o)
         if line_parts(sp.line) > 1 and any(clean_text(x.visual_tag) for x in shot.listeners or []):
             text = _before_audio(text, ONE_SPEAKER_RULE.format(who=_cap(_tag(sp.visual_tag))))
+        if o["dialogue_pacing"] and not o["timed_beats"]:  # timed beats already place the line in a window
+            text = _before_audio(text, DIALOGUE_PACING)
         return safe(text)
     if audio_mode == "voiceover" and clean_line(narration):
         voice_style = clean_text(sp.voice_style).rstrip(" .") if sp else ""
@@ -559,6 +677,71 @@ def assemble(shot: VideoShot, *, audio_mode: str | None, language: str | None, n
     body = _with_env(act, env)
     positive = NO_TEXT_POSITIVE if o["no_text"] == "positive" else ""
     return safe(" ".join(p for p in (camera, _sentence(body), positive, _audio_line(sound, o)) if p))
+
+
+def _beats(shot: VideoShot, *, audio_mode: str | None, language: str | None, env: str, sound: str, opts: dict,
+           no_text: str) -> str:
+    """A clip told in timed parts: '[00:00-00:02] Medium shot of ...', '[00:02-00:05] Cut to close-up of ..., who
+    says in Thai: ...'. Each line is tied to the one person the part shows; everyone else keeps lips closed.
+    The 'single continuous shot' closing is never added here: the parts are cuts on purpose."""
+    beats = shot.beats or []
+    dur = int(opts.get("duration") or 8)
+    times = beat_times(beats, dur)
+    lang = f" in {language}" if language else ""
+    talk = audio_mode == "dialogue"
+    out = [f"One {dur}-second clip of one moment in one place, told in {len(beats)} timed shots that cut between "
+           "angles; everyone keeps the face, clothes and place of the starting frame."]
+    said: list[str] = []
+    for i, (b, (a, z)) in enumerate(zip(beats, times)):
+        size = re.sub(r"(?i)\s+of\s+.*$", "", clean_text(b.shot)).rstrip(" .,") or "medium shot"
+        subject = clean_text(b.subject).rstrip(" .")
+        several = len(re.findall(r"(?i)\b(?:left|right|cent(?:er|re))\b", subject)) > 1
+        if several:  # a two-shot / group: the subject already places everyone
+            who = ""
+            frame = f"{'Cut to ' if i else ''}{size}: {subject}"
+        else:
+            side = frame_side(subject)
+            who = _tag(_POSITION_PREFIX.sub("", subject))
+            where = {"left": " on frame left", "right": " on frame right",
+                     "center": " in the center of the frame"}.get(side, "")
+            frame = f"{'Cut to ' if i else ''}{size} of {who}{where}"
+            if i and side in ("left", "right"):  # tie the close-up to one person of the opening frame (batch 28/11:
+                # Veo blended the father's face with the son's shirt when the cut named only the tag)
+                frame += (f", the same person who is on frame {side} in the opening shot, alone in this shot "
+                          "with their own face and clothes")
+        act = clean_text(b.action).rstrip(" .")
+        if act and who and not _HAS_ACTOR.match(act):  # 'lowers his gaze' -> 'the old man lowers his gaze'
+            act = f"{who} {act}"
+        act = _sentence(act)
+        line = b.says() if talk else ""
+        stamp = f"[{_ts(a)}-{_ts(z)}]"
+        if line:
+            spk = _tag(b.speaker or who or "the speaker")
+            style = clean_text(b.voice_style).rstrip(" .")
+            gaze = clean_text(b.gaze).rstrip(" .")
+            look = f", three-quarter profile, gaze toward {gaze}" if gaze else ", three-quarter profile"
+            voice = f" in {_a(style)} voice" if style else ""
+            out.append(f"{stamp} {_cap(frame)}{look}. {act + ' ' if act else ''}{_cap(spk)} speaks{lang}{voice}, "
+                       f"mouth clearly visible: {_end(line)} Then {spk} closes the mouth and holds the reaction.")
+            said.append(f"{_ts(a)} {spk}")
+        else:
+            out.append(f"{stamp} {_cap(frame)}. {act + ' ' if act else ''}Nobody speaks, lips closed.".rstrip())
+    if env:
+        out.append(_sentence(env))
+    if talk and said:
+        out.append(f"Speakers in order: {'; '.join(said)}. Each line is said once, only by that person; nobody "
+                   "else says any words.")
+    if no_text.strip():
+        out.append(no_text.strip())
+    sound = sound or (DEFAULT_SOUND if opts.get("default_sound", True) else "")
+    if sound:
+        out.append(f"Audio: {_cap(sound)}.")
+    return " ".join(p for p in out if p)
+
+
+_HAS_ACTOR = re.compile(r"(?i)^(?:the|a|an|he|she|they|both|his|her|their|everyone|nobody|frame|on)\b")
+_POSITION_PREFIX = re.compile(r"(?i)^\s*(?:on\s+)?(?:the\s+)?(?:frame\s+)?(?:left|right|cent(?:er|re))"
+                              r"(?:\s+of\s+the\s+frame)?\s*,?\s*")
 
 
 def _before_audio(text: str, sentence: str) -> str:

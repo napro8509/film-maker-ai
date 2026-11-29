@@ -12,6 +12,7 @@ imported for type checking, so the planner does not pull it in.
 from __future__ import annotations
 
 import copy
+import unicodedata
 import hashlib
 import json
 import os
@@ -173,8 +174,98 @@ def refuse_bad_duration(sb: "Storyboard") -> Callable[["Scene"], str | None]:
 
 
 def round_new_storyboard(sb: Any, meta: "ModelMeta") -> Any:
-    """Planner safety net (after `normalize_new_storyboard`): bad durations are rounded up. In place; returns sb."""
+    """Planner safety net (after `normalize_new_storyboard`): every scene with a spoken line is sized to it
+    (`fit_dialogue`), the other bad durations are rounded up, and new drama films get the "line first, then a held
+    reaction" prompt rule. In place; returns sb."""
+    fit_dialogue(sb, meta)
     for s in sb.scenes:
         if is_bad(sb, s, meta):
             s.duration = round_options(s.duration, allowed_for(sb, s, meta) or [])[0]
+    if hasattr(sb, "prompt_rules"):
+        pr = dict(sb.prompt_rules or {})
+        video = dict(pr.get("video") or {})
+        video.setdefault("dialogue_pacing", True)
+        pr["video"] = video
+        sb.prompt_rules = pr
     return sb
+
+
+# --- clip length from the spoken line ------------------------------------------------------------------------
+# Thai batch 26-27/11 (60 clips, measured with whisper): Thai is spoken at ~7.5-9 characters a second, a line
+# took 3-4 s, and an 8 s clip left the other 3-6 s for the model to fill with odd gestures. The clip is sized to
+# the line instead: speech + a short lead-in + a held reaction, rounded up to what the model accepts.
+
+LEAD_IN = 0.5  # seconds before the first word
+HOLD = 1.5  # seconds of reaction kept after the last word
+_NO_SPACE_SCRIPTS = (  # (first, last code point, characters spoken a second) for scripts written without spaces
+    (0x0E00, 0x0E7F, 7.5),  # Thai
+    (0x0E80, 0x0EFF, 7.5),  # Lao
+    (0x1780, 0x17FF, 7.5),  # Khmer
+    (0x3040, 0x30FF, 7.0),  # Japanese kana
+    (0x4E00, 0x9FFF, 4.5),  # CJK
+    (0xAC00, 0xD7AF, 5.0),  # Hangul (words have spaces, but syllable blocks count better)
+)
+WORDS_PER_SECOND = 2.6  # English / Vietnamese / other spaced scripts (a Vietnamese "word" is one syllable: ~3.5/s)
+
+
+def speech_seconds(text: str) -> float:
+    """Rough time to say `text` aloud at a natural pace (0 for an empty line)."""
+    text = (text or "").strip()
+    if not text:
+        return 0.0
+    letters = [c for c in text if c.isalnum() or unicodedata.category(c) == "Mn"]  # Thai vowels/tones are marks
+    for lo, hi, rate in _NO_SPACE_SCRIPTS:
+        n = sum(1 for c in letters if lo <= ord(c) <= hi)
+        if n and n >= len(letters) / 2:
+            return n / rate
+    words = [w for w in text.split() if any(c.isalnum() for c in w)]
+    vi = any(c in "ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ" for c in text.casefold())
+    return len(words) / (3.5 if vi else WORDS_PER_SECOND)
+
+
+def _spoken(sb: Any, s: Any) -> str:
+    """Words the clip says (drama `dialogue`, or the speaker / voice-over line of a basic film)."""
+    if (getattr(sb, "dialogue_language", None) or "").casefold() == "none":
+        return ""
+    if getattr(sb, "basic", False):
+        shot = getattr(s, "video_shot", None)
+        sp = getattr(shot, "speaker", None) if shot is not None else None
+        if getattr(sb, "audio", None) == "dialogue" and sp is not None and (sp.line or "").strip():
+            return sp.line
+        if getattr(sb, "audio", None) == "voiceover":
+            return s.narration or ""
+        return ""
+    return " ".join(d.line for d in (s.dialogue or []) if (d.line or "").strip())
+
+
+def fit_to_line(seconds: float, allowed: list[int]) -> int:
+    """Shortest allowed duration that holds `seconds` of speech plus the lead-in and the held reaction."""
+    need = seconds + LEAD_IN + HOLD
+    return min((x for x in sorted(allowed) if x >= need), default=max(allowed))
+
+
+def fit_dialogue(sb: Any, meta: "ModelMeta") -> dict[str, int]:
+    """New storyboards: every scene with a spoken line gets the shortest duration its model accepts that still
+    holds the line (a scene without words is left as written). In place; returns {sid: new duration} changed.
+    Models without a list of durations (Muse: always 10 s) are left alone; the edit trims those instead."""
+    changed = {}
+    for s in sb.scenes:
+        allowed = allowed_for(sb, s, meta)
+        shot = getattr(s, "video_shot", None)
+        if allowed and shot is not None and shot.beats:  # timed parts: room for every part and its line
+            from .i2v_prompt import beats_need
+
+            need = beats_need(shot.beats)
+            d = min((x for x in sorted(allowed) if x >= need - 0.25), default=max(allowed))
+            if s.duration != d:
+                s.duration = d
+                changed[s.id] = d
+            continue
+        words = _spoken(sb, s)
+        if not allowed or not words.strip():
+            continue
+        d = fit_to_line(speech_seconds(words), list(allowed))
+        if s.duration != d:
+            s.duration = d
+            changed[s.id] = d
+    return changed

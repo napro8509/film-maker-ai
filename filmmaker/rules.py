@@ -58,6 +58,11 @@ OLD_DIALOGUE_RULE = re.compile(r"All spoken dialogue is in [^;.]+; characters sp
 #: Before the lines of a short-drama scene.
 DIALOGUE_TURNS = ("Each line is spoken exactly once, only by the character named before it; no character repeats, "
                   "echoes or says another character's line, and they never speak at the same time.")
+#: Thai batch 26-27/11: a one-line scene left 3-6 s of an 8-10 s clip without words, and the model filled it with
+#: odd gestures (Muse even waited ~3.4 s before speaking). The line goes first, then a quiet held reaction.
+DIALOGUE_PACING = ("Timing: the line starts right away, within the first second of the clip. After the last word "
+                   "the speaker holds the expression and reacts quietly (a look, a breath, a small nod) until the "
+                   "clip ends: no new action, no more words.")
 #: Ambient "chatter" or a cheering crowd made Veo give part of the line to a listener (s05: the coach mouthed the
 #: boy's "Thầy ơi…"): the background makes sounds, never words.
 BACKGROUND_NO_WORDS = ("Nobody else says any words: people in the background only cheer, laugh or murmur "
@@ -201,6 +206,8 @@ RULES: tuple[Rule, ...] = (
          ("storyboard.for_flow_video",)),
     Rule("DIALOGUE_TURNS", "Thoại", "chèn", "Người nghe lặp / nói thay câu của người nói",
          ("storyboard.performance (drama)",)),
+    Rule("DIALOGUE_PACING", "Thoại", "chèn", "Câu ngắn trong clip dài: nhân vật bịa cử chỉ lạ (lô phim Thái 26/11)",
+         ("storyboard.performance (drama)", "i2v_prompt.assemble (basic)")),
     Rule("BACKGROUND_NO_WORDS", "Khớp môi", "chèn", "Ông thầy mấp máy câu “Thầy ơi…” của cậu bé (s05)",
          ("storyboard.speaker_cues",)),
     Rule("AUDIO_DIALOGUE_RULE", "Thoại", "chèn", "Một người nói / cảnh", ("formats.AUDIO['dialogue']",)),
@@ -370,6 +377,9 @@ VIDEO_RULES: tuple[Toggle | Choice, ...] = (
            "Đám đông chỉ reo, cười, rì rầm; không ai nói tiếp câu của người nói.", flows=("drama",)),
     Toggle("dialogue_turns", "Mỗi câu nói một lần, đúng người, lần lượt",
            "Kèm “X stays silent” cho người không có thoại.", flows=("drama",)),
+    Toggle("dialogue_pacing", "Nói ngay đầu cảnh, nói xong giữ phản ứng",
+           "Câu thoại bắt đầu trong giây đầu; sau câu nhân vật chỉ nhìn, thở, gật nhẹ đến hết clip, không bịa thêm "
+           "hành động hay lời. Bật sẵn cho phim mới.", default=False),
     Toggle("locked_camera", "Khoá máy quay trong cảnh thoại",
            "Thay máy quay của cảnh bằng cú máy đứng yên (85mm cận / 50mm hai người).", flows=("basic",)),
     Toggle("lens_words", "Xoá chữ camera, lens, viewer, cinematic",

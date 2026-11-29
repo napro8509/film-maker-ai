@@ -19,7 +19,7 @@ from .ai import DEFAULT_AI_MODEL, clean_ai_model
 from .i2v_prompt import VideoShot
 from .rules import (  # noqa: F401  (re-exported: other modules and tests use storyboard.<NAME>)
     EACH_ONCE, FILM_STILL_OPENER, NO_ENGLISH, NO_MUSIC_DIALOGUE, NO_OFFSCREEN, NO_TEXT_POSITIVE, PORTRAIT_KNEES_UP,
-    REF_OPENER, BACKGROUND_NO_WORDS, DIALOGUE_MAX, DIALOGUE_RULE, DIALOGUE_TURNS, I2V_SILENT_RULE, MAX_REFS, OLD_I2V_SILENT_RULE, NO_DIALOGUE_RULE,
+    REF_OPENER, BACKGROUND_NO_WORDS, DIALOGUE_MAX, DIALOGUE_PACING, DIALOGUE_RULE, DIALOGUE_TURNS, I2V_SILENT_RULE, MAX_REFS, OLD_I2V_SILENT_RULE, NO_DIALOGUE_RULE,
     NO_TEXT, OLD_DIALOGUE_RULE, OLD_NO_DIALOGUE_RULE, SILENT_SCENE_RULE, SPEAKER_LOOK_WORDS, START_FRAME_CHARS,
 )
 
@@ -114,7 +114,8 @@ class Subtitles(BaseModel):
     @field_validator("vi", "th", "en", mode="before")
     @classmethod
     def _strip(cls, v: object) -> object:
-        return (" ".join(v.split()) or None) if isinstance(v, str) else v
+        # one row per line said (scenes in timed parts keep their rows apart)
+        return ("\n".join(r for x in v.split("\n") if (r := " ".join(x.split()))) or None) if isinstance(v, str) else v
 
     @model_validator(mode="before")
     @classmethod
@@ -648,9 +649,10 @@ class Storyboard(StoryboardDraft):
         if not (self.basic and self.audio == "dialogue"):
             return self
         for s in self.scenes:
-            sp = s.video_shot.speaker if s.video_shot else None
-            line = " ".join(str(sp.line or "").split()) if sp else ""
-            if line == " ".join(str(s.narration or "").split()):
+            said = s.video_shot.spoken() if s.video_shot else []
+            # several speakers (timed parts): one subtitle row per line, split again by the editor
+            line = "\n".join(" ".join(x[1].split()) for x in said)
+            if " ".join(line.split()) == " ".join(str(s.narration or "").split()):
                 if not line:
                     s.narration, s.subtitles = None, None
                 continue
@@ -941,7 +943,7 @@ class Storyboard(StoryboardDraft):
         how = self.rule("video", "silence")
         rule = {"breath": I2V_SILENT_RULE, "laugh": SILENT_SCENE_RULE}.get(how, "")
         if (shot is None or not rule or self.audio != "dialogue" or not self.spoken_language() or rule in prompt
-                or (shot.speaker is not None and i2v_prompt.clean_line(shot.speaker.line))):
+                or shot.spoken()):
             return prompt
         for mark in ("Audio:", i2v_prompt.CLOSING):
             at = prompt.find(mark)
@@ -969,7 +971,16 @@ class Storyboard(StoryboardDraft):
         Basic films name nobody in the video prompt (Veo sees only the picture): "The speaker"."""
         by_name = {c.name.strip().casefold(): c for c in self.characters if c.name.strip()}
         if self.basic:
-            sp = scene.video_shot.speaker if scene.video_shot is not None else None
+            shot = scene.video_shot
+            if shot is not None and shot.beats:  # several speakers: each named by what the picture shows
+                out_b: list[tuple[str, str]] = []
+                for tag, _, _, name in shot.spoken():
+                    c = by_name.get((name or "").strip().casefold())
+                    who = i2v_prompt._cap(tag)
+                    if c and c.voice and c.voice.strip() and all(n != who for n, _ in out_b):
+                        out_b.append((who, c.voice.strip()))
+                return out_b
+            sp = shot.speaker if shot is not None else None
             if sp is None or not i2v_prompt.clean_line(sp.line):
                 return []
             name = (sp.character or "").strip()
@@ -988,8 +999,7 @@ class Storyboard(StoryboardDraft):
     def _video_extras(self, scene: Scene | None) -> list[str]:
         """Sentences of the optional video rules for this scene, in order."""
         out: list[str] = []
-        talks = scene is not None and (bool(scene.video_shot and scene.video_shot.speaker
-                                             and i2v_prompt.clean_line(scene.video_shot.speaker.line))
+        talks = scene is not None and (bool(scene.video_shot and scene.video_shot.spoken())
                                         if self.basic else bool(self.speaks() and scene.spoken_lines()))
         if scene is not None and talks and self.rule("video", "voices"):
             out += [f"{who}'s voice: {v.rstrip('.')}." for who, v in self._speaker_voices(scene)]
@@ -1178,6 +1188,8 @@ class Storyboard(StoryboardDraft):
             silent = [c.name for c in self.scene_characters(scene) if c.name.strip().casefold() not in speakers]
             if silent and turns:
                 parts.append(f"{' and '.join(silent)} {'stays' if len(silent) == 1 else 'stay'} silent.")
+            if self.rule("video", "dialogue_pacing"):
+                parts.append(DIALOGUE_PACING)
         return " ".join(parts)
 
     def muse_warnings(self) -> dict[str, list[str]]:
@@ -1396,7 +1408,7 @@ class Storyboard(StoryboardDraft):
         """What `i2v_prompt.assemble` adds to a structured video prompt, from the video rules."""
         o: dict[str, bool | str | int] = {k: self.rule("video", k) for k in (
             "no_text", "facing", "locked_camera", "lens_words", "listener_silent", "closed_smile", "lip_lock",
-            "default_sound", "closing", "timed_beats")}
+            "default_sound", "closing", "timed_beats", "dialogue_pacing")}
         if scene is not None and scene.duration:
             o["duration"] = int(scene.duration)
         return o
@@ -1418,7 +1430,7 @@ class Storyboard(StoryboardDraft):
             n = " ".join((s.narration or "").split())
             if n and s.subtitles:
                 for c in SUBTITLE_CODES:
-                    if getattr(s.subtitles, c) == n:
+                    if " ".join((getattr(s.subtitles, c) or "").split()) == n:
                         return c
         return "vi"
 
