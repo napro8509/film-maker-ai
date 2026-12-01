@@ -33,6 +33,8 @@ def test_beat_times_fill_the_clip_in_whole_seconds():
     assert all(b > a for a, b in t) and all(t[n][1] == t[n + 1][0] for n in range(len(t) - 1))
     assert beat_times(beats, 10)[-1][1] == 10  # Muse
     assert beat_times([Beat(shot="close-up", subject="frame left, x")] * 9, 4)[-1][1] == 9  # >= 1 s each
+    quick = [Beat.model_validate(b) for b in (BEATS[0], {**BEATS[1], "line": "พ่อมาแล้ว"}, BEATS[2])]
+    assert beat_times(quick, 8)[1] == (2, 3)  # a short early line is cut on time; the last speaker holds
 
 
 def test_prompt_is_timed_and_names_every_speaker():

@@ -62,3 +62,24 @@ def test_silent_sentence_asks_for_no_crying_and_replaces_the_old_one():
     old = sb.video_prompt(s).replace("Audio:", OLD_I2V_SILENT_RULE + " Audio:", 1)
     out = sb.for_flow_video(old, s)
     assert OLD_I2V_SILENT_RULE not in out and out.count(I2V_SILENT_RULE) == 1
+
+
+def test_a_voice_from_the_phone_keeps_its_words():
+    from filmmaker.storyboard import I2V_OFFSCREEN_VOICE_RULE
+
+    sb = _sb()
+    sb.scenes[0].video_shot.audio = "From the phone earpiece a tinny voice says in Thai: เด็กคนนั้น. Room tone."
+    p = _sent(sb, 0)
+    assert I2V_OFFSCREEN_VOICE_RULE in p and I2V_SILENT_RULE not in p
+    assert "the soundtrack is only the ambient sound" not in p
+
+
+def test_the_phone_line_keeps_its_subtitle():
+    sb = _sb()
+    raw = sb.model_dump()
+    raw["scenes"][0]["video_shot"]["audio"] = "From the phone earpiece a tinny voice says in Thai: เด็กคนนั้น. Room tone."
+    raw["scenes"][0]["narration"] = "เด็กคนนั้น"
+    raw["scenes"][1]["narration"] = "not said by anyone"
+    sb2 = Storyboard.model_validate(raw)
+    assert sb2.scenes[0].narration == "เด็กคนนั้น"
+    assert sb2.scenes[1].narration == SPEAKER["line"]

@@ -93,6 +93,10 @@ SILENT_SCENE_RULE = ("Nobody speaks in this scene: no dialogue, no words, no voi
 #: no face in frame. Said positively, like the rest of these templates.
 I2V_SILENT_RULE = ("Everyone in the frame keeps lips closed and stays wordless the whole time; the soundtrack is "
                    "only the ambient sound of the place.")
+#: A scene whose Audio line has a voice from off screen (a phone, a radio, someone out of frame): "เหมือนพ่อ" s07
+#: (2026-11-30) lost the assistant's Thai line on the phone and Veo made one up in English.
+I2V_OFFSCREEN_VOICE_RULE = ("Everyone in the frame keeps lips closed and stays wordless the whole time; the only words "
+                            "are the off-screen voice in the Audio line, said once.")
 #: The sentence used before; prompts that still carry it get I2V_SILENT_RULE instead.
 OLD_I2V_SILENT_RULE = ("Everyone in the frame keeps lips closed and stays wordless the whole time; the only human "
                        "sounds are breathing, sighs or soft crying.")
@@ -217,6 +221,8 @@ RULES: tuple[Rule, ...] = (
     Rule("OLD_NO_DIALOGUE_RULE", "Âm thanh", "chèn", "Câu cũ, prompt đã lưu được thay", ("storyboard.for_flow_video",)),
     Rule("SILENT_SCENE_RULE", "Âm thanh", "chèn", "Veo bịa thoại ở ~½ số cảnh không thoại",
          ("storyboard.for_flow_video (drama)",)),
+    Rule("I2V_OFFSCREEN_VOICE_RULE", "Âm thanh", "chèn", "Giọng qua điện thoại / ngoài khung mất lời, Veo bịa "
+         "tiếng Anh (เหมือนพ่อ s07, 30/11)", ("storyboard._silent_shot (basic)",)),
     Rule("I2V_SILENT_RULE", "Âm thanh", "chèn", "Veo cho nhân vật nói tiếng Anh ở ~½ số cảnh của phim Thái; bản cũ "
          "đòi tiếng khóc làm Flow báo “Audio generation failed”", ("storyboard._silent_shot (basic)",)),
     Rule("OLD_I2V_SILENT_RULE", "Âm thanh", "chèn", "Câu cũ, prompt đã lưu được thay", ("storyboard._silent_shot",)),

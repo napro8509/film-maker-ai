@@ -175,7 +175,7 @@ def beats_need(beats: list[Beat] | None) -> float:
 
 def beat_times(beats: list[Beat], duration: float) -> list[tuple[int, int]]:
     """Whole-second [start, end) of every part in a `duration`-second clip. Parts get what they need; spare
-    seconds go to the parts with a line (the speaker holds the reaction), else to every part; a clip too short is
+    seconds go to the last part with a line (that speaker holds the reaction), else to every part; a clip too short is
     shared out in proportion. Every part keeps at least one second."""
     if not beats:
         return []
@@ -184,8 +184,13 @@ def beat_times(beats: list[Beat], duration: float) -> list[tuple[int, int]]:
     talk = [i for i, b in enumerate(beats) if b.says()]
     spare = total - sum(need)
     if spare > 0:
-        for i in talk or range(len(beats)):
-            need[i] += spare / len(talk or beats)
+        # Veo starts the next line right after the previous one, so an earlier part that holds longer than its
+        # line puts the reply under the wrong face: the spare seconds go to the last part with a line.
+        if talk:
+            need[talk[-1]] += spare
+        else:
+            for i in range(len(beats)):
+                need[i] += spare / len(beats)
     else:
         # too tight: the lines lose their pad first (a quick reply is fine), then everything shrinks alike
         pads = {i: min(BEAT_PAD, need[i] - BEAT_MIN) for i in talk}

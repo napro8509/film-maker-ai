@@ -19,7 +19,7 @@ from .ai import DEFAULT_AI_MODEL, clean_ai_model
 from .i2v_prompt import VideoShot
 from .rules import (  # noqa: F401  (re-exported: other modules and tests use storyboard.<NAME>)
     EACH_ONCE, FILM_STILL_OPENER, NO_ENGLISH, NO_MUSIC_DIALOGUE, NO_OFFSCREEN, NO_TEXT_POSITIVE, PORTRAIT_KNEES_UP,
-    REF_OPENER, BACKGROUND_NO_WORDS, DIALOGUE_MAX, DIALOGUE_PACING, DIALOGUE_RULE, DIALOGUE_TURNS, I2V_SILENT_RULE, MAX_REFS, OLD_I2V_SILENT_RULE, NO_DIALOGUE_RULE,
+    REF_OPENER, BACKGROUND_NO_WORDS, DIALOGUE_MAX, DIALOGUE_PACING, DIALOGUE_RULE, DIALOGUE_TURNS, I2V_OFFSCREEN_VOICE_RULE, I2V_SILENT_RULE, MAX_REFS, OLD_I2V_SILENT_RULE, NO_DIALOGUE_RULE,
     NO_TEXT, OLD_DIALOGUE_RULE, OLD_NO_DIALOGUE_RULE, SILENT_SCENE_RULE, SPEAKER_LOOK_WORDS, START_FRAME_CHARS,
 )
 
@@ -652,7 +652,10 @@ class Storyboard(StoryboardDraft):
             said = s.video_shot.spoken() if s.video_shot else []
             # several speakers (timed parts): one subtitle row per line, split again by the editor
             line = "\n".join(" ".join(x[1].split()) for x in said)
-            if " ".join(line.split()) == " ".join(str(s.narration or "").split()):
+            free = " ".join(str(s.narration or "").split())
+            if not said and free and s.video_shot and free in " ".join((s.video_shot.audio or "").split()):
+                continue  # a voice from off screen (a phone, a radio) whose words are in the Audio line
+            if " ".join(line.split()) == free:
                 if not line:
                     s.narration, s.subtitles = None, None
                 continue
@@ -942,6 +945,8 @@ class Storyboard(StoryboardDraft):
         shot = scene.video_shot if scene is not None else None
         how = self.rule("video", "silence")
         rule = {"breath": I2V_SILENT_RULE, "laugh": SILENT_SCENE_RULE}.get(how, "")
+        if rule and shot is not None and self._speech_in_prompt(shot.audio or ""):
+            rule = I2V_OFFSCREEN_VOICE_RULE  # the words of a phone / an off-screen voice are in the Audio line
         if (shot is None or not rule or self.audio != "dialogue" or not self.spoken_language() or rule in prompt
                 or shot.spoken()):
             return prompt
