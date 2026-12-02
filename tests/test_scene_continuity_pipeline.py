@@ -287,8 +287,9 @@ def test_chain_through_flow_chat_ui(env, ui_ok):
     pipe.g.ui_image_to_image = ui_i2i
     kf_only(pipe, only={"s02"})
     kfs = env.tmp / "out" / "keyframes"
-    assert sent == [[kfs / "s01.png", (env.tmp / "minh.png").resolve(), (env.tmp / "lan.png").resolve(),
-                     (env.tmp / "tuan.png").resolve()]]
+    expected = [kfs / "s01.png", (env.tmp / "minh.png").resolve(), (env.tmp / "lan.png").resolve(),
+                (env.tmp / "tuan.png").resolve()]
+    assert sent and all(files == expected for files in sent)  # resent for free while the pictures fail Pre-QC
     st = env.state("s02")
     if ui_ok:
         assert st["keyframe_from"] == "s01" and st["keyframe_from_sha"] == sha(kfs / "s01.png")

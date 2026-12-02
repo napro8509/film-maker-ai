@@ -55,11 +55,13 @@ def test_unreadable_media_is_not_judged(tmp_path):
     assert (tmp_path / "s01.mp4").is_file()
 
 
-def test_upload_names_are_unique():
-    from pathlib import Path
-
-    names = {flow_ui.upload_name(Path("/k/s07.png")) for _ in range(50)}
-    assert len(names) == 50 and all(n.startswith("fm-s07-") and n.endswith(".png") for n in names)
+def test_upload_name_follows_the_picture_content(tmp_path):
+    a = tmp_path / "s07.png"
+    a.write_bytes(b"one")
+    first = flow_ui.upload_name(a)
+    assert first == flow_ui.upload_name(a) and first.startswith("fm-s07-") and first.endswith(".png")
+    a.write_bytes(b"two")  # the picture was remade: it must not be taken for the old upload
+    assert flow_ui.upload_name(a) != first
 
 
 def _run_i2v(monkeypatch, tmp_path, refs):

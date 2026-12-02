@@ -113,8 +113,15 @@ def test_keyframe_scene_draws_keyframe_on_chat(env):
     prompt: "they gather"
     characters: [Lan, Hoa, Tuan, Bao, Minh]
 """)
-    i2i = ui_call(ucalls, "i2i", "s1")
+    i2i = ui_call(ucalls, "i2i", "s1_c1")
     assert i2i is not None
+    # one request for 4 pictures, all scored, one kept as the keyframe
+    assert [Path(i2i[i + 1]).stem for i, a in enumerate(i2i) if a == "--also"] == ["s1_c2", "s1_c3", "s1_c4"]
+    assert [c[0] for c in ucalls].count("i2i") == 1
+    out = Path(i2i[i2i.index("-o") + 1]).parents[2]
+    rec = json.loads((out / "keyframes" / "qc_keyframes.json" if (out / "keyframes" / "qc_keyframes.json").exists()
+                      else out / "qc_keyframes.json").read_text(encoding="utf-8"))["s1"]
+    assert rec["num_candidates"] == 4 and (out / "keyframes" / "s1.png").is_file()
     # Minh has no picture, so only the four with Flow characters are attached, each by name.
     assert refs(i2i) == ["character:Lan", "character:Hoa", "character:Tuan", "character:Bao"]
     assert all(c[:2] != ["image", "i2i"] for c in gcalls)  # never the CLI i2i

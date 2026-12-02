@@ -28,6 +28,9 @@ out = Path(argv[argv.index("-o") + 1]); out.parent.mkdir(parents=True, exist_ok=
 if argv[0] in ("i2i", "char", "image"):  # one image (muse_ui `image` too)
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=green:s=64x36",
                     "-frames:v", "1", str(out)], check=True)
+    for i, a in enumerate(argv):  # more pictures of the same request
+        if a == "--also":
+            Path(argv[i + 1]).write_bytes(out.read_bytes())
 else:
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:d=1:r=24",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out)], check=True)

@@ -1,7 +1,7 @@
 """Image-to-video and image-to-image on the new Google Flow chat composer (flow.google.com), by driving the page.
 
 gflow-cli refuses image-to-video on accounts that only have the agent chat composer
-(exit 36). In the browser the same thing works by hand: "+" -> Upload media -> Add to
+(exit 36). In the browser the same thing works by hand: "+" -> pick the picture by name (Upload media only the first time) -> Add to
 prompt -> type -> Start generation -> Approve. This script does exactly those clicks.
 On accounts served the agent-only composer gflow refuses image-to-image too (#799), even
 from local files; `i2i` attaches the character pictures the same way and downloads the
@@ -49,6 +49,12 @@ AGENT_PANEL = "flow-agent-panel"
 HISTORY_BTN = f'{AGENT_PANEL} button[aria-label="Open session history"]'
 CREATE_SESSION_TEXT = "Create new session"
 ADD_MENU = "flow-add-menu-popover-content"
+# Agent settings -> Image defaults -> "Number of outputs" (x1..x4), kept per project; checked on 2026-12-03.
+AGENT_SETTINGS_BTN = f'{AGENT_PANEL} button[aria-label="Agent settings"]'
+SETTINGS_BACK_BTN = f'{AGENT_PANEL} button[aria-label="Back"]'
+OUTPUTS_TOGGLE = 'flow-toggles[aria-label="Number of outputs"] button[role=radio]'
+IMAGE_OUTPUTS = 4  # pictures Flow makes per request: always set to this before asking for a picture
+PARTIAL_WAIT = 90  # with some of the asked pictures in, how long without another one before settling for those
 PERMISSION = "flow-permission-message"
 BUBBLE = "flow-chat-bubble"
 VIDEO_TILE = "flow-video-tile"
@@ -387,22 +393,31 @@ _SELECTION_JS = """(menu, name) => {
 
 
 def upload_name(image: Path) -> str:
-    """A name no other upload in the project has: Flow lists uploads by file name, not always newest first,
-    and the same name (s08.png) can be there twice. The only safe pick is the item with this exact name."""
-    import uuid
+    """The name this picture has in the Flow project: its file name plus a hash of its content. The same picture
+    always gets the same name, so it is uploaded once and picked from the "+" menu afterwards; a changed picture
+    (a remade s08.png) gets another name. The only safe pick is the item with this exact name."""
+    import hashlib
 
     stem = re.sub(r"[^A-Za-z0-9_-]+", "-", image.stem)[:40] or "image"
-    return f"fm-{stem}-{uuid.uuid4().hex[:8]}{image.suffix.lower() or '.png'}"
+    digest = hashlib.sha256(image.read_bytes()).hexdigest()[:10]
+    return f"fm-{stem}-{digest}{image.suffix.lower() or '.png'}"
 
 
 def _attach(page, image: Path, deadline: Deadline | None = None) -> None:
-    """Upload `image` and put exactly that picture in the chat box. Never another upload: a wrong picture
-    attached here makes Veo animate the wrong scene (and costs credits)."""
+    """Put exactly this picture in the chat box: pick it from the project's uploads when it is already there
+    ("+" -> search its name -> Add to prompt), upload it only when it is not. Never another upload: a wrong
+    picture attached here makes Veo animate the wrong scene (and costs credits)."""
     import shutil
     import tempfile
+    import uuid
 
+    name = upload_name(image)
+    found = _attach_existing(page, name, image.name, deadline)
+    if found == "attached":
+        return
+    if found == "stuck":  # listed but never ready (a broken earlier upload): send it again under a new name
+        name = f"{Path(name).stem}-{uuid.uuid4().hex[:6]}{Path(name).suffix}"
     with tempfile.TemporaryDirectory(prefix="fm-up-") as tmp:
-        name = upload_name(image)
         copy = Path(tmp) / name
         shutil.copyfile(image, copy)
         _attach_named(page, copy, image.name, deadline)
@@ -426,9 +441,8 @@ def _video_rights(page, deadline: Deadline | None) -> None:
     log("  đã xác nhận quyền dùng video (theo --agree-video-rights)")
 
 
-def _attach_named(page, image: Path, shown: str, deadline: Deadline | None) -> None:
-    name = image.name
-    before = page.locator(CHIP).count()
+def _open_uploads(page):
+    """Open the "+" menu of the chat box on its Uploads tab."""
     page.locator(ADD_BTN).click()
     menu = page.locator(ADD_MENU)
     menu.wait_for(state="visible", timeout=15_000)
@@ -436,6 +450,66 @@ def _attach_named(page, image: Path, shown: str, deadline: Deadline | None) -> N
     if uploads_tab.count():
         uploads_tab.first.click()
         time.sleep(0.8)
+    return menu
+
+
+def _select_asset(page, menu, name: str, timeout: float) -> bool:
+    """Select the listed upload called `name`; True once "Add to prompt" would add exactly it.
+
+    Seen on Flow 2026-11-11: a new upload is listed (not always first) with a spinner while Flow processes it;
+    the selected upload has the class "asset-item-active" (aria-selected stays "false"); selection is one-of (a
+    click moves it) and Flow REMEMBERS the last one, even from an earlier session, so "Add to prompt" is on before
+    we pick anything and would attach that old picture. That is how clips were made from the wrong scene. So:
+    click only OUR item, and press Add only when ours is the one selected, processed, and nothing else is."""
+    stem = Path(name).stem
+    mine = menu.locator(ASSET_ITEM).filter(has=page.locator(ASSET_TITLE, has_text=stem)).first
+    add = menu.locator("button", has_text="Add to prompt").first
+    state = {"clicked": 0.0}
+
+    def selected() -> bool:
+        info = menu.evaluate(_SELECTION_JS, name) or {}
+        if not info.get("mine"):
+            return False
+        if info.get("active"):
+            return not info.get("busy") and not info.get("others") and add.is_enabled()
+        if time.time() - state["clicked"] >= 4:
+            mine.click()
+            state["clicked"] = time.time()
+        return False
+
+    return bool(_wait(selected, timeout, 1.0))
+
+
+def _attach_existing(page, name: str, shown: str, deadline: Deadline | None) -> str:
+    """Attach the upload called `name` that the project already has, without uploading anything.
+    "attached", "missing" (not in the project) or "stuck" (listed, but it cannot be picked)."""
+    before = page.locator(CHIP).count()
+    menu = _open_uploads(page)
+    search = menu.locator('input[aria-label="Search assets"]')
+    if search.count():
+        search.first.fill(Path(name).stem)
+        time.sleep(1.0)
+    result = "missing"
+    if _wait(lambda: (menu.evaluate(_SELECTION_JS, name) or {}).get("mine"), _cap(deadline, 6), 1.0):
+        result = "stuck"
+        if _select_asset(page, menu, name, _cap(deadline, 30)):
+            menu.locator("button", has_text="Add to prompt").first.click()
+            if _wait(lambda: page.locator(CHIP).count() > before, _cap(deadline, 60), 1.0):
+                result = "attached"
+                log(f"  dùng lại ảnh đã có trên Flow: {shown} (không tải lên lại)")
+    elif search.count():
+        search.first.fill("")  # Flow may remember the search text: leave the list whole for the upload
+    if menu.is_visible():
+        page.keyboard.press("Escape")
+    if deadline is not None and deadline.expired() and result != "attached":
+        raise _pre_send_timeout()
+    return result
+
+
+def _attach_named(page, image: Path, shown: str, deadline: Deadline | None) -> None:
+    name = image.name
+    before = page.locator(CHIP).count()
+    menu = _open_uploads(page)
     with page.expect_file_chooser(timeout=15_000) as fc:
         menu.locator("button", has_text="Upload media").first.click()
     fc.value.set_files(str(image))
@@ -465,26 +539,7 @@ def _attach_named(page, image: Path, shown: str, deadline: Deadline | None) -> N
     if how is None:
         raise give_up(f"Đã tải ảnh lên nhưng không thấy “{shown}” trong danh sách ảnh của Flow.")
     if how == "listed":
-        # Seen on Flow 2026-11-11: the upload is listed (not always first) with a spinner while Flow processes
-        # it; the selected upload has the class "asset-item-active" (aria-selected stays "false"); selection is
-        # one-of (a click moves it) and Flow REMEMBERS the last one, even from an earlier session, so "Add to
-        # prompt" is on before we pick anything and would attach that old picture. That is how clips were made
-        # from the wrong scene. So: click only OUR item, and press Add only when ours is the one selected,
-        # processed, and nothing else is selected.
-        state = {"clicked": 0.0}
-
-        def selected() -> bool:
-            info = menu.evaluate(_SELECTION_JS, name) or {}
-            if not info.get("mine"):
-                return False
-            if info.get("active"):
-                return not info.get("busy") and not info.get("others") and add.is_enabled()
-            if time.time() - state["clicked"] >= 4:
-                mine.click()
-                state["clicked"] = time.time()
-            return False
-
-        if not _wait(selected, _cap(deadline, 150), 1.0):
+        if not _select_asset(page, menu, name, _cap(deadline, 150)):
             raise give_up(f"Flow chưa xử lý xong ảnh “{shown}” vừa tải lên (chưa chọn được để gắn vào chat).")
         add.click()
     if not _wait(lambda: page.locator(CHIP).count() > before, _cap(deadline, 60), 1.0):
@@ -1222,13 +1277,17 @@ def _wait_video(page, titles_before: list[str], bubbles_before: int, out: Path, 
 IMAGE_NAMES = {"nano2": "Nano Banana 2", "nanopro": "Nano Banana Pro", "imagen4": "Imagen 4"}
 
 
-def build_image_prompt(prompt: str, *, refs: int, aspect: str, model: str | None) -> str:
+def build_image_prompt(prompt: str, *, refs: int, aspect: str, model: str | None, count: int = 1) -> str:
     spec = [f"aspect ratio {aspect}"]
     if model:
         spec.append(f"model {IMAGE_NAMES.get(model, model)}")
+    what = f"Make exactly {count} image{'s' if count > 1 else ''} (not a video), {', '.join(spec)}. "
+    if count > 1:
+        what += (f"They are {count} separate outputs, {count} variations of the same shot; never a grid or a "
+                 "collage. ")
     if not refs:  # text-only picture (a location, a shot with no character)
-        return f"Make exactly 1 image (not a video), {', '.join(spec)}. Image: " + prompt.strip()
-    return (f"Make exactly 1 image (not a video), {', '.join(spec)}. "
+        return what + "Image: " + prompt.strip()
+    return (what +
             f"The {refs} attached image(s) are character references: keep those characters' faces, hair and "
             "clothes identical, but do not copy their pose or background. Image: " + prompt.strip())
 
@@ -1253,18 +1312,50 @@ def _stable_image_ids(page, settle: float = 4.0, limit: float = 30.0) -> list[st
     return last or []
 
 
-def _new_image(page, before: list[str]) -> tuple[str, str] | None:
-    """(media id, src) of the newest image tile if it was not in the grid before and has loaded."""
+def _new_images(page, before: list[str]) -> list[tuple[str, str]]:
+    """(media id, src) of the loaded image tiles that appeared above everything that was in the grid before."""
     _scroll_grid_top(page)
     found = page.locator(GRID_TILE).evaluate_all(
         "els => els.map(e => e.querySelector('flow-image-tile img[data-media-id]')).filter(Boolean)"
-        ".slice(0, 1).map(i => [i.getAttribute('data-media-id'), i.getAttribute('src') || ''])")
-    if not found:
-        return None
-    mid, src = found[0]
-    if mid in before or "/asb/" not in src:
-        return None
-    return mid, src
+        ".map(i => [i.getAttribute('data-media-id'), i.getAttribute('src') || ''])")
+    new = []
+    for mid, src in found:
+        if mid in before:  # newest first: from here on, old pictures (the grid may render more of them later)
+            break
+        if "/asb/" in src:
+            new.append((mid, src))
+    return new
+
+
+def _set_image_outputs(page, count: int = IMAGE_OUTPUTS) -> None:
+    """Agent settings -> Image defaults -> "Number of outputs" = x`count`. Best effort: the prompt asks for the
+    number of pictures too, so a changed settings page only gets a log line."""
+    _side_panel(page)
+    try:
+        btn = page.locator(AGENT_SETTINGS_BTN)
+        if not btn.count():
+            log("  (không thấy “Agent settings” của Flow, giữ cấu hình số ảnh hiện tại)")
+            return
+        btn.first.click()
+        defaults = page.locator(f"{AGENT_PANEL} button", has_text="Image defaults")
+        defaults.first.click(timeout=10_000)
+        toggle = page.locator(OUTPUTS_TOGGLE).filter(has_text=re.compile(rf"^\s*x{count}\s*$")).first
+        toggle.wait_for(state="visible", timeout=10_000)
+        if toggle.get_attribute("aria-checked") != "true":
+            toggle.click()
+            if _wait(lambda: toggle.get_attribute("aria-checked") == "true", 5):
+                log(f"  đã đặt cấu hình ảnh của Flow thành x{count}")
+                time.sleep(1.0)  # let Flow save it
+            else:
+                log(f"  (không đặt được cấu hình ảnh x{count} trên Flow)")
+    except Exception as exc:
+        log(f"  (không đặt được cấu hình ảnh x{count} trên Flow: {str(exc).splitlines()[0]})")
+    for _ in range(2):  # Image defaults -> Agent settings -> chat
+        back = page.locator(SETTINGS_BACK_BTN)
+        if not back.count() or not back.first.is_visible():
+            break
+        back.first.click()
+        time.sleep(0.8)
 
 
 def _download_image(ctx, src: str, out: Path) -> bool:
@@ -1289,8 +1380,12 @@ def run_i2i(args) -> dict:
         if kind == "file" and not Path(value).expanduser().is_file():
             raise Fail(EXIT_USAGE, f"không thấy ảnh {value}")
     out = Path(args.out).expanduser()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    prompt = build_image_prompt(args.prompt, refs=len(refs), aspect=args.aspect, model=args.model)
+    targets = [out, *(Path(p).expanduser() for p in args.also or [])]  # one file per picture asked for
+    if len(targets) > IMAGE_OUTPUTS:
+        raise Fail(EXIT_USAGE, f"Flow tạo tối đa {IMAGE_OUTPUTS} ảnh một lần")
+    for t in targets:
+        t.parent.mkdir(parents=True, exist_ok=True)
+    prompt = build_image_prompt(args.prompt, refs=len(refs), aspect=args.aspect, model=args.model, count=len(targets))
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -1301,6 +1396,7 @@ def run_i2i(args) -> dict:
         ctx, page = _session(pw, Path(args.profile_dir).expanduser(), args.channel, window, args.project)
         try:
             _new_session(page)  # fresh chat: no context from earlier scenes
+            _set_image_outputs(page)
             _clear_prompt(page)
             _attach_refs(page, refs)
             editor = page.locator(EDITOR)
@@ -1322,6 +1418,8 @@ def run_i2i(args) -> dict:
             log("  đã gửi yêu cầu tạo ảnh, chờ Flow…")
 
             started, answered, res = time.time(), False, None
+            saved: dict[str, Path] = {}  # media id -> file, one per picture downloaded
+            last_new = started
             while time.time() - started < args.timeout:
                 # Images are free; Flow may still ask to confirm. Never approve anything that makes a video.
                 _to_side_panel(page)
@@ -1337,32 +1435,40 @@ def run_i2i(args) -> dict:
                         answered = True
                         log("  đã đồng ý tạo ảnh")
                 texts = _bubble_texts(page)[bubbles_before:]
-                if any(FAILED_RE.search(t) for t in texts[1:]):
-                    res = "failed"
-                    break
+                failed = any(FAILED_RE.search(t) for t in texts[1:])
                 try:
-                    new = _new_image(page, before)
+                    new = [n for n in _new_images(page, before) if n[0] not in saved]
                 except Exception as exc:
                     if not _transient(exc):
                         raise
-                    new = None
+                    new = []
                 if new:
                     time.sleep(2)  # let Flow finish publishing the file behind the thumbnail
-                    if _download_image(ctx, new[1], out):
-                        LAST_MEDIA["id"] = new[0]
-                        res = "ok"
-                        break
+                    for mid, src in new[:len(targets) - len(saved)]:
+                        if _download_image(ctx, src, targets[len(saved)]):
+                            saved[mid] = targets[len(saved)]
+                            last_new = time.time()
+                if len(saved) == len(targets) or (saved and time.time() - last_new >= PARTIAL_WAIT):
+                    break
+                if failed and not saved:
+                    res = "failed"
+                    break
                 time.sleep(3)
             if res == "failed":
                 texts = [t.strip() for t in _bubble_texts(page)[bubbles_before:] if t.strip()]
                 raise Fail(EXIT_GENERATION_FAILED, "Flow báo tạo ảnh lỗi: " + texts[-1][:400])
-            if res is None:
+            if not saved:
                 texts = [t.strip() for t in _bubble_texts(page)[bubbles_before:] if t.strip()]
                 raise Fail(EXIT_TIMEOUT, f"Quá {args.timeout}s mà chưa có ảnh mới trên Flow. Trả lời của Flow: "
                            + (texts[-1][:300] if texts else "(không có)"))
-            log(f"  đã tải ảnh về: {out} ({out.stat().st_size // 1024} KB)")
+            if len(saved) < len(targets):
+                log(f"  ! Flow chỉ trả về {len(saved)}/{len(targets)} ảnh")
+            images = [{"local_path": str(p), "media_id": mid} for mid, p in saved.items()]
+            LAST_MEDIA["id"] = images[0]["media_id"]
+            for p in saved.values():
+                log(f"  đã tải ảnh về: {p} ({p.stat().st_size // 1024} KB)")
             return {"status": "ok", "local_path": str(out), "succeeded": True, "media_id": LAST_MEDIA["id"],
-                    "images": [{"local_path": str(out), "media_id": LAST_MEDIA["id"]}]}
+                    "images": images}
         finally:
             try:
                 ctx.close()
@@ -1394,9 +1500,10 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--ref", action="append")
     a.add_argument("--duration", type=int)
     a.add_argument("--max-credits", type=int, default=0, help="reject Flow's offer above this many credits (0 = no limit)")
-    b = sub.add_parser("i2i", help="one image from a prompt (+ character reference images) (free)")
+    b = sub.add_parser("i2i", help="images from a prompt (+ character reference images) (free)")
     common(b, 300)
     b.add_argument("--ref", action="append", help="none = a text-only picture")
+    b.add_argument("--also", action="append", help="file for one more picture of the same request (up to 3 times)")
     c = sub.add_parser("char", help="a Flow character (Characters -> New character) from a description (free)")
     common(c, 300)
     c.add_argument("--name", required=True)

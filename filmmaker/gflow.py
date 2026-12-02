@@ -506,7 +506,9 @@ class Gflow:
         payload = self.run_json("project", "create", "--name", title)
         return payload.get("project_id") or "DRY-RUN-PROJECT"
 
-    def text_to_image(self, prompt: str, *, out: Path, aspect: str, model: str, project: str | None) -> Path:
+    def text_to_image(self, prompt: str, *, out: Path, aspect: str, model: str, project: str | None,
+                      also: list[Path] | None = None) -> Path:
+        """`also` (more files for more pictures) is filled only when the Flow chat page makes the picture."""
         if is_muse(model):
             return self.muse_image(prompt, [], out=out, aspect=aspect)
         if not self.t2i_via_chat:
@@ -527,7 +529,8 @@ class Gflow:
                     return Path(images[0]["local_path"])
                 return out
         with self.ui_lock:
-            return self.ui_image_to_image(prompt, [], out=out, aspect=aspect, model=model, project=project)
+            return self.ui_image_to_image(prompt, [], out=out, aspect=aspect, model=model, project=project,
+                                          **({"also": also} if also else {}))
 
     def catalog_images(self, project: str) -> list[dict[str, Any]]:
         """Images gflow knows about in a Flow project (generated or uploaded), from its local catalog.
@@ -848,9 +851,10 @@ class Gflow:
         return (Path(local) if local else out), payload.get("media_id")
 
     def ui_image_to_image(self, prompt: str, refs: list[Path], *, out: Path, aspect: str, model: str,
-                          project: str | None) -> Path:
+                          project: str | None, also: list[Path] | None = None) -> Path:
         """Image guided by the characters' pictures through the Flow chat page (free), for accounts where
-        gflow refuses i2i (agent-only composer, gflow #799)."""
+        gflow refuses i2i (agent-only composer, gflow #799). `also` = files for more pictures of the same
+        request (Flow makes up to 4 at once); fewer may come back, so check which files exist."""
         if is_muse(model):
             return self.muse_image(prompt, refs, out=out, aspect=aspect)
         cmd = self.ui_command()
@@ -863,10 +867,13 @@ class Gflow:
                 "-o", str(out), "--profile-dir", str(profile or "none"), "--timeout", str(min(600, self.timeout))]
         for r in refs:
             args += ["--ref", str(r)]
+        for p in also or []:
+            args += ["--also", str(p)]
         if self.ui_window in ("show", "hidden", "headless"):
             args += ["--window", self.ui_window]
         self.log(ui_log_line(cmd, "i2i", [*(a for r in refs for a in ("--ref", str(r))), "--aspect", aspect,
-                                          "--model", model], prompt))
+                                          "--model", model, *(a for p in also or [] for a in ("--also", str(p)))],
+                             prompt))
         if self.dry_run:
             return out
         payload = self._run_ui(args, "ảnh có thể vẫn đang tạo trên Flow", spent=False)

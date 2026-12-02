@@ -50,6 +50,9 @@ _UNSET: Any = object()
 #: A first keyframe candidate with at least this Pre-QC score (and PASS) is taken without making the others (F8).
 EARLY_PASS_SCORE = 8
 
+#: The Flow chat page makes this many pictures per request: a keyframe made there is always scored out of them.
+FLOW_CHAT_OUTPUTS = 4
+
 #: Muse (free) would not make the video: its own "Failed to create" row, or a written refusal.
 MUSE_REFUSED = re.compile(r"Muse \(giao diện chat\): Muse (báo không tạo được|không tạo) video")
 
@@ -270,12 +273,13 @@ class Pipeline:
         cap = ref_caps.image_cap(kw.get("model"))
         if (self.state.data.get("i2i_ui") or self._prefer_ui(refs, project, cap)) and self.g.ui_available():
             return self._image_via_ui(what, ui_prompt, self.ui_refs(refs, project), kw)
+        cli_kw = {k: v for k, v in kw.items() if k != "also"}  # gflow's own i2i: one picture per request
         ref_args = files if project in self._no_media_refs else self.flow_refs(refs, project)
         ref_args = self._cap_cli_refs(ref_args, refs, cap, "ảnh")
         files = files[:cap] if cap is not None else files
         while True:
             try:
-                return self._with_retries(what, lambda: self.g.image_to_image(self.sb.for_flow(prompt), ref_args, **kw),
+                return self._with_retries(what, lambda: self.g.image_to_image(self.sb.for_flow(prompt), ref_args, **cli_kw),
                                           opts.max_retries)
             except GflowError as exc:
                 if exc.fatal and exc.exit_code != EXIT_NOT_PORTED:
@@ -308,7 +312,8 @@ class Pipeline:
 
     def ui_refs(self, refs: list[tuple[str, Path]], project: str) -> list[Path | str]:
         """References for the Flow chat page: a character made on Flow's Characters page is attached by its
-        name (Flow keeps its face itself); anything else is uploaded as a picture."""
+        name (Flow keeps its face itself); anything else goes as a picture file (the page picks it from the project's
+        uploads by name, and uploads it only the first time)."""
         out: list[Path | str] = []
         if is_muse(self.sb.model):  # the video goes to Muse, which takes local pictures only (no Flow names)
             return [p for _, p in refs]
@@ -320,6 +325,15 @@ class Pipeline:
             else:
                 out.append(p)
         return out
+
+    def _chat_batch(self, refs: list[tuple[str, Path]], project: str, model: str) -> bool:
+        """True when a keyframe with these references is made on the Flow chat page, where one request returns
+        FLOW_CHAT_OUTPUTS pictures (gflow's own commands and Muse make one picture per request)."""
+        if is_muse(model) or self.g.dry_run or not self.g.ui_available():
+            return False
+        if not refs:
+            return bool(getattr(self.g, "t2i_via_chat", False))
+        return bool(self.state.data.get("i2i_ui") or self._prefer_ui(refs, project, ref_caps.image_cap(model)))
 
     def _image_via_ui(self, what: str, prompt: str, files: list[Path | str], kw: dict) -> Path | None:
         self.log(f"  → {what} qua giao diện chat của Flow")
@@ -769,9 +783,12 @@ class Pipeline:
 
     def _generate_one_keyframe(self, sent: str, dest: Path, refs: list[tuple[str, Path]], kinds: list[str],
                                project: str, opts: RunOptions, *, src: Scene | None, loc: Location | None,
-                               quiet_refs: bool = False, model: str | None = None) -> tuple[Path, bool]:
+                               quiet_refs: bool = False, model: str | None = None,
+                               also: list[Path] | None = None) -> tuple[Path, bool]:
         dest.parent.mkdir(parents=True, exist_ok=True)
         kw = dict(out=dest, aspect=self.sb.aspect, model=model or self.sb.image_model, project=project)
+        if also:  # more pictures from the same request (Flow chat page only, see `_chat_batch`)
+            kw["also"] = also
         img = None
         if refs:
             log_line = "" if (quiet_refs or loc is not None) else None
@@ -795,7 +812,12 @@ class Pipeline:
     def _generate_candidates_parallel(self, sent: str, paths: list[Path], refs: list[tuple[str, Path]],
                                       kinds: list[str], project: str, opts: RunOptions, *, src: Scene | None,
                                       loc: Location | None, model: str | None = None) -> tuple[list[Path], bool]:
-        """Generate `len(paths)` candidate keyframes in parallel (ViMax style). Pre-warms `flow_refs` once."""
+        """Generate `len(paths)` candidate keyframes: in one request on the Flow chat page, else in parallel
+        (ViMax style). Pre-warms `flow_refs` once."""
+        if len(paths) > 1 and self._chat_batch(refs, project, model or self.sb.image_model):
+            first, chained = self._generate_one_keyframe(sent, paths[0], refs, kinds, project, opts, src=src,
+                                                         loc=loc, model=model, also=paths[1:])
+            return [p for p in (first, *paths[1:]) if p.is_file()] or [first], chained
         if refs and not is_muse(model or self.sb.image_model) and project and project not in self._no_media_refs:
             try:
                 self.flow_refs(refs, project)
@@ -866,6 +888,8 @@ class Pipeline:
         self.log(f"  ⇄ [ViMax Pre-QC] {self._image_ai(self.sb.image_model)} 2 lần vẫn chưa đạt — tạo riêng keyframe "
                  f"{s.id} bằng {self._image_ai(alt)}…")
         cdir = self.candidate_dir()
+        if self._chat_batch(refs, project, alt):
+            n_cand = FLOW_CHAT_OUTPUTS
         alt_paths = [cdir / f"{s.id}_a{i}.png" for i in range(1, n_cand + 1)]
         sent_alt = self.sb.for_flow_keyframe(self.sb.image_prompt(s_retry), s_retry)
         try:
@@ -914,6 +938,9 @@ class Pipeline:
         # + the film's image rules and dialogue staging; the state keeps `prompt` (default rules, fingerprint)
         sent = self.sb.for_flow_keyframe(self.sb.image_prompt(s), s)
         n_cand = self._effective_candidates(opts)
+        batch = self._chat_batch(refs, project, self.sb.image_model)
+        if batch:  # always 4 at once there, scored and the best one kept, whatever the candidates setting says
+            n_cand = FLOW_CHAT_OUTPUTS
         use_vimax = not self.g.dry_run and (n_cand > 1 or opts.pre_qc_gate or bool(self.sb.qc_gate))
         if not self.g.dry_run:
             cdir0 = self.candidate_dir()
@@ -961,10 +988,11 @@ class Pipeline:
                 return self._on_other_ai(exc, alt, lambda: self._generate_candidates_parallel(
                     sent, paths, refs, kinds, self._project_for(alt, project), opts, src=src, loc=loc, model=alt))
 
-        serial = n_cand > 1 and self._images_one_at_a_time()
+        serial = not batch and n_cand > 1 and self._images_one_at_a_time()
         if n_cand > 1:
-            self.log(f"  [ViMax Pre-QC] Sinh {n_cand} keyframe ứng viên cho {s.id}"
-                     + (" (lần lượt trên một trình duyệt; ứng viên đầu đạt thì dừng)…" if serial else " song song…"))
+            how = (" trong một lần gửi (x4)…" if batch else
+                   " (lần lượt trên một trình duyệt; ứng viên đầu đạt thì dừng)…" if serial else " song song…")
+            self.log(f"  [ViMax Pre-QC] Sinh {n_cand} keyframe ứng viên cho {s.id}{how}")
         if serial:
             # F8: one browser makes the pictures one after the other (~2 min each on the Flow chat page): a first
             # candidate that clearly passes is taken, instead of always waiting for the others.

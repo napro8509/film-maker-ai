@@ -137,3 +137,53 @@ def test_attach_picks_only_the_new_upload_never_an_older_one(page, tmp_path):
     chips = page.locator(flow_ui.CHIP).all_inner_texts()
     assert len(chips) == 1
     assert chips[0].startswith("fm-s07-") and chips[0].endswith(".png"), chips  # never "s08.png"
+
+
+def test_attach_reuses_the_upload_the_project_already_has(page, tmp_path):
+    img = tmp_path / "minh.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+    page.set_content(ATTACH_PAGE % {"process_ms": 0, "preselected": "true"})
+    page.evaluate("n => items.push({name: n, ready: true, on: false})", flow_ui.upload_name(img))
+    chosen = []
+    page.on("filechooser", lambda fc: chosen.append(fc))
+    flow_ui._attach(page, img, flow_ui.Deadline(60))
+    assert page.locator(flow_ui.CHIP).all_inner_texts() == [flow_ui.upload_name(img)]
+    assert not chosen  # nothing was uploaded
+
+
+SETTINGS_PAGE = """
+<flow-agent-panel></flow-agent-panel>
+<script>
+  let outputs = 'x1';
+  const panel = document.querySelector('flow-agent-panel');
+  function chat() { panel.innerHTML = `<button aria-label="Agent settings" onclick="settings()">s</button>
+    <flow-creative-agent-prompt-box><div class="ProseMirror">.</div></flow-creative-agent-prompt-box>`; }
+  function settings() { panel.innerHTML = `<button aria-label="Back" onclick="chat()">b</button>
+    <button onclick="imagePage()">Image defaults</button>`; }
+  function imagePage() { panel.innerHTML = `<button aria-label="Back" onclick="settings()">b</button>
+    <flow-toggles aria-label="Number of outputs">` + ['x1','x2','x3','x4'].map(v =>
+    `<button role="radio" aria-checked="${v === outputs}" onclick="outputs='${v}';imagePage()">${v}</button>`).join('') +
+    '</flow-toggles>'; }
+  chat();
+</script>
+"""
+
+
+def test_image_defaults_are_set_to_four_outputs(page):
+    page.set_content(SETTINGS_PAGE)
+    flow_ui._set_image_outputs(page)
+    assert page.evaluate("outputs") == "x4"
+    assert page.locator(flow_ui.AGENT_SETTINGS_BTN).count() == 1  # back on the chat
+
+
+def test_new_images_are_only_those_above_the_old_ones(page):
+    tile = '<flow-grid-tile-container><flow-image-tile><img data-media-id="%s" src="%s"></flow-image-tile></flow-grid-tile-container>'
+    page.set_content("<cdk-virtual-scroll-viewport>" + tile % ("n1", "https://x/asb/1") + tile % ("n2", "blob:loading")
+                     + tile % ("n3", "https://x/asb/3") + tile % ("old", "https://x/asb/o")
+                     + tile % ("older", "https://x/asb/p") + "</cdk-virtual-scroll-viewport>")
+    assert [m for m, _ in flow_ui._new_images(page, ["old"])] == ["n1", "n3"]
+
+
+def test_image_prompt_asks_for_four_separate_pictures():
+    text = flow_ui.build_image_prompt("a veranda", refs=2, aspect="9:16", model=None, count=4)
+    assert text.startswith("Make exactly 4 images") and "never a grid" in text
