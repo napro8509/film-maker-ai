@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -276,6 +278,65 @@ def resolve_page_token(
     )
 
 
+# --- Facebook video cover -----------------------------------------------------
+
+
+def set_facebook_thumbnail(
+    video_id: str,
+    image_path: Path,
+    *,
+    access_token: str,
+    log: Callable[[str], None] = print,
+    http_fn: Callable[..., tuple[int, dict[str, str], dict[str, Any]]] = _http_json,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    wait_attempts: int = 60,
+) -> bool:
+    """Make `image_path` the preferred thumbnail of a Page video. Never raises PublishError:
+    the video is already published, so a rejected cover is only a warning.
+
+    Needs pages_manage_engagement and pages_read_user_content on top of the publishing scopes.
+    """
+    base = f"{FB_GRAPH_BASE}/{urllib.parse.quote(str(video_id))}"
+    auth = {"Authorization": f"OAuth {access_token}"}
+    try:
+        # Facebook picks its own frame while processing, which would replace an early cover.
+        log("Facebook Reels: chờ Facebook xử lý xong để đặt ảnh bìa…")
+        for _ in range(wait_attempts):
+            _, _, res = http_fn(f"{base}?fields=status", headers=auth)
+            status = res.get("status") or {}
+            phase = (status.get("processing_phase") or {}).get("status")
+            if status.get("video_status") == "ready" or phase == "complete":
+                break
+            if status.get("video_status") == "error" or phase == "error":
+                raise PublishError("Facebook xử lý video bị lỗi.")
+            sleep_fn(5)
+        else:
+            raise PublishError("Facebook xử lý video quá lâu.")
+
+        boundary = f"filmmaker-{uuid.uuid4().hex}"
+        mime = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
+        body = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="is_preferred"\r\n\r\ntrue\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="source"; filename="{image_path.name}"\r\n'
+            f"Content-Type: {mime}\r\n\r\n"
+        ).encode("utf-8") + image_path.read_bytes() + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        log(f"Facebook Reels: đang đặt ảnh bìa ({image_path.name})…")
+        _, _, res = http_fn(
+            f"{base}/thumbnails",
+            method="POST",
+            headers={**auth, "Content-Type": f"multipart/form-data; boundary={boundary}"},
+            data=body,
+        )
+        if res.get("success") is False:
+            raise PublishError(f"Facebook từ chối ảnh: {res}")
+    except (PublishError, OSError) as exc:
+        log(f"⚠ Reel đã đăng nhưng không đặt được ảnh bìa: {exc} "
+            "(token cần thêm quyền pages_manage_engagement và pages_read_user_content).")
+        return False
+    log("✔ Facebook Reels: đã đặt ảnh bìa.")
+    return True
+
+
 # --- Facebook Reels uploader --------------------------------------------------
 
 
@@ -286,6 +347,7 @@ def upload_facebook_reel(
     access_token: str,
     title: str,
     description: str,
+    thumbnail_path: Path | None = None,
     log: Callable[[str], None] = print,
     http_fn: Callable[..., tuple[int, dict[str, str], dict[str, Any]]] = _http_json,
 ) -> dict[str, Any]:
@@ -352,6 +414,10 @@ def upload_facebook_reel(
     )
     reel_url = f"https://www.facebook.com/reel/{video_id}"
     log(f"✔ Facebook Reels đã đăng: {reel_url}")
+    thumb_uploaded = False
+    if thumbnail_path and thumbnail_path.is_file():
+        thumb_uploaded = set_facebook_thumbnail(
+            str(video_id), thumbnail_path, access_token=access_token, log=log, http_fn=http_fn)
     return {
         "platform": "facebook_reel",
         "video_id": str(video_id),
@@ -359,6 +425,7 @@ def upload_facebook_reel(
         "title": title,
         "description": description,
         "at": _now(),
+        "thumbnail_uploaded": thumb_uploaded,
         "response": finish_res,
     }
 
@@ -682,6 +749,7 @@ def publish_film(
                     access_token=resolve_page_token(cfg.fb_page_id, cfg.fb_access_token, http_fn=http_fn),
                     title=meta["title"],
                     description=meta["description"],
+                    thumbnail_path=thumb if thumb.is_file() else None,
                     log=log,
                     http_fn=http_fn,
                 )
