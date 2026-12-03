@@ -245,6 +245,37 @@ def _http_json(
         raise PublishError(f"Lỗi kết nối mạng tới {urllib.parse.urlparse(url).netloc}: {exc.reason}") from exc
 
 
+def resolve_page_token(
+    page_id: str,
+    access_token: str,
+    *,
+    http_fn: Callable[..., tuple[int, dict[str, str], dict[str, Any]]] = _http_json,
+) -> str:
+    """Return the Page Access Token for `page_id`.
+
+    Settings may hold a User token (the usual copy from Graph API Explorer), which Facebook
+    rejects on /video_reels with "(#200) Subject does not have permission to post videos".
+    A User token lists its pages on /me/accounts; a Page token cannot, so it is used as is.
+    """
+    try:
+        _, _, res = http_fn(
+            f"{FB_GRAPH_BASE}/me/accounts?fields=id,access_token&limit=100",
+            headers={"Authorization": f"OAuth {access_token}"},
+        )
+    except PublishError:
+        return access_token
+    pages = res.get("data")
+    if not isinstance(pages, list):
+        return access_token
+    for page in pages:
+        if str(page.get("id")) == str(page_id) and page.get("access_token"):
+            return str(page["access_token"])
+    raise PublishError(
+        f"Token Facebook là User token nhưng không quản lý Page {page_id} (hoặc thiếu quyền pages_show_list). "
+        "Kiểm tra lại Page ID và token trong Cài đặt."
+    )
+
+
 # --- Facebook Reels uploader --------------------------------------------------
 
 
@@ -648,7 +679,7 @@ def publish_film(
                 info = upload_facebook_reel(
                     final_mp4,
                     page_id=cfg.fb_page_id,
-                    access_token=cfg.fb_access_token,
+                    access_token=resolve_page_token(cfg.fb_page_id, cfg.fb_access_token, http_fn=http_fn),
                     title=meta["title"],
                     description=meta["description"],
                     log=log,
@@ -658,7 +689,7 @@ def publish_film(
                 info = upload_facebook_story(
                     final_mp4,
                     page_id=cfg.fb_page_id,
-                    access_token=cfg.fb_access_token,
+                    access_token=resolve_page_token(cfg.fb_page_id, cfg.fb_access_token, http_fn=http_fn),
                     description=meta["description"],
                     log=log,
                     http_fn=http_fn,
