@@ -141,4 +141,14 @@ def test_i2v_fallback_passes_character_refs_to_chat(env):
     i2v = ui_call(ucalls, "i2v", "v1")
     assert i2v is not None and "--image" in i2v  # the start frame is still attached first
     # At most 2 next to the start frame (Flow takes 3 images on Veo Lite): the two the prompt names, not Tuan.
-    assert refs(i2v) == ["character:Lan", "character:Hoa"]
+    assert refs(i2v) == []  # Veo: the start picture goes alone
+
+
+@pytest.mark.parametrize("reply", [
+    "Veo 3.1 - Lite does not support multiple character entities.",
+    "Veo models require audio references to be paired with reference images when generating",
+])
+def test_veo_reference_refusals_are_recognised(reply):
+    from filmmaker.pipeline import REF_UNSUPPORTED
+
+    assert REF_UNSUPPORTED.search(reply)

@@ -62,7 +62,9 @@ OUTFIT_CHANGE = " (if the description of this shot dresses {name} differently, u
 
 #: Flow's chat agent declining because the pictures sent with a video are over the model's limit.
 REF_LIMIT = re.compile(r"maximum of \d+ (total )?(image )?references?|reference (count|images?)[^.]{0,40}(above|exceed)", re.I)
-REF_UNSUPPORTED = re.compile(r"does(n't| not) support (character( entity)?|image|multiple) references?", re.I)
+REF_UNSUPPORTED = re.compile(r"does(n't| not) support (character( entity)?|image|multiple) references?"
+                             r"|does(n't| not) support multiple character( entit(y|ies))?"
+                             r"|require audio references to be paired", re.I)
 
 
 class State:
@@ -1500,7 +1502,13 @@ class Pipeline:
     def _start_frame_refs(self, s: Scene, project: str) -> list[Path | str]:
         """The characters attached next to the start picture (Flow characters by name, others as pictures) so
         their faces stay identical: at most 2, the ones who speak or act first (Flow takes 3 images in all on
-        Veo Lite; with more it stops and asks which mode to use, and the render hangs)."""
+        Veo Lite; with more it stops and asks which mode to use, and the render hangs). None on Veo: since
+        3/12/2026 Flow refuses two characters there and wants audio references with reference pictures, each
+        refusal costing a 4-minute wait, so the start picture (made from the portraits) goes alone."""
+        if (self.sb.model or "").startswith("veo"):
+            if self.sb.start_frame_char_refs(s):
+                self.log("  Veo: chỉ gửi ảnh mở đầu (Flow không nhận ảnh nhân vật kèm theo).")
+            return []
         picked = self.sb.start_frame_char_refs(s)
         left = [n for n, _ in self.sb.scene_ui_char_refs(s) if n not in {x for x, _ in picked}]
         if left:
