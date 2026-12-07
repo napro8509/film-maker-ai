@@ -29,7 +29,7 @@ from typing import Any, Callable, Literal
 
 import yaml
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ValidationError
 from starlette.concurrency import run_in_threadpool
 
@@ -51,6 +51,7 @@ from ..thumbnail import ThumbnailError
 from .. import crawler as cr
 from .. import video_analysis as va
 from .. import clone as cl
+from . import remote as remote_mod
 from . import ui_prefs
 
 STATIC = Path(__file__).parent / "static"
@@ -783,10 +784,48 @@ def create_app(workspace: Path, *, port: int = 8765, token: str | None = None) -
         return "Anthropic API"
 
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost", "testserver"}
+    remote = remote_mod.Remote(remote_mod.config_path(SETTINGS_PATH), port)
+    app.state.remote = remote
+
+    async def json_body(request: Request) -> Any:
+        try:
+            return json.loads(await request.body() or b"null")
+        except ValueError:
+            return None
+
+    async def remote_guard(request: Request) -> Response | None:
+        """The answer that stops a request coming through the proxy, or None to let it through."""
+        cfg = remote.config()
+        if not remote.host_allowed(request.headers, cfg):
+            return JSONResponse({"detail": "host not allowed"}, status_code=403)
+        path, method = request.url.path, request.method
+        if path == "/remote/login":
+            return None
+        if not remote.valid_session(request.cookies.get(remote_mod.COOKIE), cfg):
+            if path == "/" and method == "GET":
+                return HTMLResponse(remote_mod.login_page(), headers={"Cache-Control": "no-store"})
+            return JSONResponse({"detail": {"message": "Phiên đăng nhập đã hết. Hãy đăng nhập lại.",
+                                            "reason": "remote_login"}}, status_code=401)
+        if method in ("GET", "HEAD"):
+            return None
+        body = await json_body(request) if "json" in request.headers.get("content-type", "") else None
+        why = remote_mod.forbidden(method, path, body)
+        if why:
+            return JSONResponse({"detail": {"message": why, "reason": "remote_forbidden"}}, status_code=403)
+        question = remote_mod.confirmation(method, path, body)
+        if question and request.headers.get("x-remote-confirm") != "1":
+            return JSONResponse({"detail": {"message": question, "reason": "remote_confirm"}}, status_code=428)
+        return None
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
-        if request.headers.get("host", "") not in allowed_hosts:
+        is_remote = remote.is_remote(request.headers)
+        request.state.remote = is_remote
+        if is_remote:
+            stop = await remote_guard(request)
+            if stop is not None:
+                return stop
+        elif request.headers.get("host", "") not in allowed_hosts:
             return JSONResponse({"detail": "host not allowed"}, status_code=403)
         if request.url.path.startswith("/api/") and request.method not in ("GET", "HEAD"):
             if not secrets.compare_digest(request.headers.get("x-token", ""), token):
@@ -1143,8 +1182,63 @@ def create_app(workspace: Path, *, port: int = 8765, token: str | None = None) -
 
     # ---- static page ----
 
+    # ---- remote access (phone through Tailscale) ----
+
+    def remote_status(request: Request) -> dict[str, Any]:
+        if request.state.remote:
+            return {"remote": True}
+        cfg = remote.config()
+        host = cfg["host"]
+        return {"remote": False, "enabled": bool(cfg["enabled"]), "host": host, "port": cfg["port"],
+                "current_port": remote.port, "pin_set": bool(cfg["pin"]),
+                "detected_host": "" if host else remote_mod.detect_host(),
+                "tailscale": bool(remote_mod.tailscale_binary()), "keep_awake": remote.awake.active,
+                "url": f"https://{host}/" if host else "",
+                "command": f"tailscale serve --bg {cfg['port']}",
+                "sessions": sum(1 for v in cfg["sessions"].values() if v > remote.clock())}
+
+    @app.get("/api/remote")
+    def get_remote(request: Request) -> dict[str, Any]:
+        return remote_status(request)
+
+    @app.put("/api/remote")
+    def put_remote(request: Request, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            remote.update(
+                enabled=bool(body["enabled"]) if "enabled" in body else None,
+                host=str(body["host"]) if "host" in body else None,
+                port=int(body["port"]) if body.get("port") else None,
+                pin=str(body["pin"]) if body.get("pin") else None,
+                logout_all=bool(body.get("logout_all")))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc))
+        return remote_status(request)
+
+    @app.post("/remote/login")
+    def remote_login(request: Request, body: dict[str, Any]) -> Response:
+        if not request.state.remote:
+            raise HTTPException(404)
+        try:
+            session = remote.login(str(body.get("pin") or ""))
+        except remote_mod.Locked as exc:
+            return JSONResponse({"detail": f"Nhập sai quá nhiều lần. Thử lại sau {(exc.wait + 59) // 60} phút."},
+                                status_code=429, headers={"Retry-After": str(exc.wait)})
+        if not session:
+            return JSONResponse({"detail": "Sai mã PIN / mật khẩu."}, status_code=401)
+        res = JSONResponse({"ok": True})
+        res.set_cookie(remote_mod.COOKIE, session, max_age=remote_mod.SESSION_DAYS * 86400, path="/",
+                       httponly=True, secure=True, samesite="strict")
+        return res
+
+    @app.post("/api/remote/logout")
+    def remote_logout(request: Request) -> Response:
+        remote.logout(request.cookies.get(remote_mod.COOKIE))
+        res = JSONResponse({"ok": True})
+        res.delete_cookie(remote_mod.COOKIE, path="/", secure=True, httponly=True, samesite="strict")
+        return res
+
     @app.get("/", response_class=HTMLResponse)
-    def index() -> str:
+    def index(request: Request) -> str:
         html = (STATIC / "index.html").read_text(encoding="utf-8")
         raw = _raw_settings()
         s = load_settings()
@@ -1153,6 +1247,7 @@ def create_app(workspace: Path, *, port: int = 8765, token: str | None = None) -
         if saved_theme in ("light", "dark"):
             html = html.replace('<html lang="vi">', f'<html lang="vi" data-theme="{saved_theme}">', 1)
         html = html.replace("__THEME__", saved_theme)
+        html = html.replace("__REMOTE__", "1" if request.state.remote else "")
         return html.replace("__TOKEN__", token)
 
     @app.get("/static/{name}")
@@ -3893,6 +3988,7 @@ def serve(workspace: Path, *, port: int = 8765, open_browser: bool = True) -> No
     import uvicorn
 
     app = create_app(workspace, port=port)
+    app.state.remote.activate()
     url = f"http://127.0.0.1:{port}/"
     print(f"Film Maker đang chạy: {url}\nThư mục dự án: {workspace.expanduser()}\nNhấn Ctrl+C để tắt.")
     if open_browser:

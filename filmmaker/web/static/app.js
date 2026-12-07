@@ -98,11 +98,22 @@ async function api(method, url, body, isForm) {
     if (isForm) opt.body = body;
     else { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
   }
+  return send(url, opt);
+}
+
+async function send(url, opt) {
   const r = await fetch(url, opt);
   let data = null;
   try { data = await r.json(); } catch { /* empty */ }
   if (!r.ok) {
     const d = data && data.detail;
+    // From a phone: a lost session goes back to the PIN page; risky actions are asked once more, then resent.
+    if (d && d.reason === "remote_login") location.reload();
+    if (d && d.reason === "remote_confirm" && !opt.headers["X-Remote-Confirm"]) {
+      if (!confirm(d.message)) { const err = new Error("Đã huỷ."); err.status = r.status; err.detail = d; throw err; }
+      opt.headers["X-Remote-Confirm"] = "1";
+      return send(url, opt);
+    }
     // detail may be a string, or an object {message, reason, ...} (409/428, e.g. reason "model_retired" carries retired, "needs_confirm" carries scenes)
     const msg = typeof d === "string" ? d : d && typeof d.message === "string" ? d.message : d ? JSON.stringify(d) : `Lỗi máy chủ (HTTP ${r.status})`;
     const err = new Error(msg);
@@ -4890,7 +4901,52 @@ function renderCrawlHistory() {
 
 /* ---------- settings & credits ---------- */
 
+const IS_REMOTE = () => document.querySelector?.('meta[name="remote"]')?.content === "1";
+
+/* Settings on a phone: only the look and signing out; keys and logins stay on the Mac. */
+function openPhoneSettings() {
+  const theme = h("select", { value: currentTheme(), onchange: (e) => saveTheme(e.target.value) },
+    h("option", { value: "auto" }, "Theo hệ thống"), h("option", { value: "light" }, "Sáng"), h("option", { value: "dark" }, "Tối"));
+  modal({
+    title: "Cài đặt",
+    body: h("div", { class: "stack" },
+      h("p", { class: "help" }, "Bạn đang điều khiển từ xa. API key, đăng nhập Flow / Muse và khôi phục backup chỉ làm được trên máy Mac."),
+      field("Chế độ màu", theme)),
+    buttons: [{ label: "Đóng" }, { label: "Đăng xuất", cls: "danger", onclick: async () => {
+      try { await api("POST", "/api/remote/logout"); location.reload(); } catch (e) { toast(e.message, "error"); }
+    } }],
+  });
+}
+
+/* Settings on the Mac: remote access has its own Apply button (separate file, applied at once). */
+function remoteSection() {
+  const box = h("div", { class: "stack" }, h("p", { class: "row small" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Đang đọc cấu hình…")));
+  const draw = (r) => {
+    const on = h("input", { type: "checkbox", checked: r.enabled });
+    const host = h("input", { type: "text", value: r.host || r.detected_host || "", placeholder: "ten-may.tailxxxx.ts.net", autocapitalize: "off", spellcheck: "false" });
+    const port = h("input", { type: "number", min: 1024, max: 65535, value: r.port });
+    const pin = h("input", { type: "password", autocomplete: "new-password", placeholder: r.pin_set ? "Đã đặt · nhập để đổi" : "Ít nhất 6 ký tự" });
+    const send = async (body, done) => {
+      try { draw(await api("PUT", "/api/remote", body)); toast(done, "ok"); } catch (e) { toast(e.message, "error"); }
+    };
+    put(box,
+      h("label", { class: "check" }, on, h("span", {}, "Cho phép điều khiển từ điện thoại qua Tailscale",
+        h("span", { class: "sub" }, "Khi bật, Mac được giữ không ngủ lúc app đang mở."))),
+      h("div", { class: "grid3" }, field("Tên máy Tailscale", host), field("Mã PIN / mật khẩu", pin), field("Cổng cố định", port)),
+      r.enabled && r.port !== r.current_port ? h("div", { class: "banner warn" }, icon("alert"), h("div", { class: "b-body" },
+        `App đang chạy ở cổng ${r.current_port}. Hãy thoát và mở lại app để dùng cổng ${r.port}.`)) : null,
+      h("p", { class: "help" }, r.tailscale ? "Chạy một lần trong Terminal: " : "Cài Tailscale trên Mac và điện thoại (cùng tài khoản), rồi chạy trong Terminal: ",
+        h("code", {}, r.command), r.url ? " — sau đó mở trên điện thoại: " : "", r.url ? h("code", {}, r.url) : null),
+      h("div", { class: "row" },
+        h("button", { class: "btn sm", onclick: () => send({ enabled: on.checked, host: host.value.trim(), port: +port.value, pin: pin.value || undefined }, "Đã áp dụng truy cập từ xa") }, "Áp dụng"),
+        r.sessions ? h("button", { class: "btn sm ghost", onclick: () => send({ logout_all: true }, "Đã đăng xuất mọi thiết bị") }, `Đăng xuất mọi thiết bị (${r.sessions})`) : null));
+  };
+  api("GET", "/api/remote").then(draw).catch((e) => put(box, h("p", { class: "help" }, e.message)));
+  return h("section", { class: "settings-sec" }, h("h3", {}, "Truy cập từ xa (điện thoại)"), box);
+}
+
 async function openSettings() {
+  if (IS_REMOTE()) return openPhoneSettings();
   let s;
   try { s = await api("GET", "/api/settings"); } catch (e) { toast(e.message, "error"); return; }
   const key = h("input", { type: "password", placeholder: s.anthropic_key_set ? `Đã lưu (${s.anthropic_key_hint}) · nhập để thay` : s.anthropic_key_from_env ? "Đang dùng biến môi trường ANTHROPIC_API_KEY" : "sk-ant-…", autocomplete: "off" });
@@ -5052,6 +5108,7 @@ async function openSettings() {
             field("Chế độ hiển thị YouTube mặc định", ytPriv),
             h("p", { class: "help" }, "Token được lưu bảo mật ở ~/.config/filmmaker/settings.json (chỉ tài khoản máy bạn đọc được).")));
       })(),
+      remoteSection(),
       h("section", { class: "settings-sec" }, h("h3", {}, "Giao diện"), h("div", { class: "grid2" }, field("Chế độ màu", theme)))),
     buttons: [{ label: "Huỷ" }, { label: "Lưu", cls: "primary", onclick: async (c) => {
       try {

@@ -130,7 +130,27 @@ Nếu máy có lệnh `claude` đã đăng nhập (`claude` rồi gõ `/login`),
 sẽ tự gọi qua Claude Code. Muốn chọn rõ: `filmmaker plan "..." --backend claude_code` hoặc `--backend api`.
 Khi gọi Claude Code, `ANTHROPIC_API_KEY` được gỡ khỏi môi trường để không bị tính phí API.
 
-Server chỉ nghe trên `127.0.0.1` và mỗi lần mở có một mã riêng, nên trang web khác không gọi được vào để render.
+Server chỉ nghe trên `127.0.0.1` và mỗi lần mở có một mã riêng, nên trang web khác không gọi được vào để render. Muốn dùng từ điện thoại, xem mục dưới.
+
+## Điều khiển từ điện thoại (Tailscale)
+
+Phim vẫn được tạo trên Mac; điện thoại chỉ mở giao diện web của app qua mạng riêng Tailscale.
+
+1. Cài [Tailscale](https://tailscale.com/download) trên Mac và điện thoại, đăng nhập cùng một tài khoản.
+2. Trong app: **Cài đặt → Truy cập từ xa**, nhập tên máy (`ten-may.tailxxxx.ts.net`), đặt mã PIN / mật khẩu (ít nhất 6 ký tự, nên dài hơn), bật và bấm **Áp dụng**.
+3. Thoát và mở lại app để dùng cổng cố định (mặc định 8765).
+4. Chạy một lần trong Terminal (lần đầu Tailscale có thể yêu cầu bật HTTPS):
+
+```bash
+tailscale serve --bg 8765
+```
+
+5. Trên điện thoại (đang bật Tailscale) mở `https://ten-may.tailxxxx.ts.net/` và nhập PIN.
+
+- Đừng dùng `tailscale funnel`: lệnh đó đưa app ra internet công khai.
+- Nhập sai 5 lần thì khoá 15 phút. Phiên đăng nhập giữ 30 ngày; đổi PIN hoặc tắt truy cập từ xa sẽ đăng xuất mọi thiết bị.
+- Từ điện thoại không đổi được cài đặt / API key (trừ chế độ màu), không đăng nhập Flow / Muse, không khôi phục backup. Xoá, đăng video và render video được hỏi xác nhận.
+- Khi bật, app giữ Mac không ngủ (`caffeinate`). MacBook gập máy vẫn ngủ nếu không cắm nguồn và màn hình ngoài.
 
 ## Dùng nhanh
 

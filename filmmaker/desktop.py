@@ -1,6 +1,7 @@
 """Native macOS window for Film Maker (no browser, no server to start by hand).
 
-The FastAPI backend runs inside this process on a random 127.0.0.1 port and the
+The FastAPI backend runs inside this process on a random 127.0.0.1 port (a fixed
+one while remote access is on) and the
 UI is shown in a native WKWebView window via pywebview. Closing the window quits
 the app.
 """
@@ -41,6 +42,23 @@ def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def _pick_port() -> int:
+    """A random free port; with remote access on, the fixed one `tailscale serve` forwards to (if free)."""
+    from .web import remote
+
+    cfg = remote.load_config()
+    if cfg["enabled"]:
+        try:
+            with socket.socket() as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", int(cfg["port"])))
+            return int(cfg["port"])
+        except OSError as exc:
+            print(f"[từ xa] cổng {cfg['port']} đang bận ({exc}); điện thoại chưa vào được cho tới khi cổng trống", flush=True)
+            _notify("Film Maker", f"Cổng {cfg['port']} đang bận nên điện thoại chưa truy cập được. Tắt chương trình đang dùng cổng rồi mở lại app.")
+    return _free_port()
 
 
 def _window_background() -> str:
@@ -173,7 +191,7 @@ def main(workspace: Path | None = None) -> None:
     _login_shell_path()
 
     workspace = workspace or Path(os.environ.get("FILMMAKER_WORKSPACE") or Path.home() / "FilmMaker")
-    port = _free_port()
+    port = _pick_port()
     app = create_app(workspace, port=port)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     server.install_signal_handlers = lambda: None  # we're not on the main thread
@@ -183,6 +201,7 @@ def main(workspace: Path | None = None) -> None:
             break
         time.sleep(0.025)
 
+    app.state.remote.activate()
     threading.Thread(target=_check_flow_driver_access, daemon=True).start()
 
     base = f"http://127.0.0.1:{port}/"

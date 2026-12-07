@@ -215,6 +215,8 @@ function createSession({ serverSettings, serverSavedTheme, initialLocal = {} }) 
   const loadPublish = () => {};
   const checkAuth = () => {};
   const startLogin = () => {};
+  const IS_REMOTE = () => false;  // on the Mac; remote access has its own tests
+  const remoteSection = () => null;
   const startJob = () => {};
 
   const code = [
