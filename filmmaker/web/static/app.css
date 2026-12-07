@@ -162,7 +162,7 @@ button.pill:hover { background: var(--surface-2); border-color: var(--border-str
 .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .lbl { font-size: var(--fs-1); font-weight: var(--fw-bold); color: var(--text-muted); }
 .lbl .hint { font-weight: 400; }
-input[type=text], input[type=number], input[type=password], select, textarea {
+input[type=text], input[type=url], input[type=number], input[type=password], select, textarea {
   width: 100%; min-height: var(--ctl); padding: 6px var(--sp-3); border-radius: var(--r-2); border: 1px solid var(--border-strong);
   background: var(--surface); outline: none; font-size: var(--fs-2); transition: border-color var(--ease), box-shadow var(--ease);
 }
@@ -435,7 +435,7 @@ textarea.yaml { font-family: var(--mono); font-size: var(--fs-1); min-height: 60
 .menu .m-sep { height: 1px; background: var(--border); margin: var(--sp-1) 0; }
 
 /* ============ modal ============ */
-.overlay { position: fixed; inset: 0; background: var(--overlay); z-index: 50; display: grid; place-items: center; padding: var(--sp-4); animation: fade .12s; }
+.overlay { position: fixed; inset: 0; background: var(--overlay); z-index: 50; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: var(--sp-4); animation: fade .12s; }
 @keyframes fade { from { opacity: 0; } }
 .modal { background: var(--surface); border-radius: var(--r-3); width: min(560px, 100%); max-height: calc(100vh - 32px); display: flex; flex-direction: column; box-shadow: var(--sh-3); border: 1px solid var(--border); }
 .modal.wide { width: min(760px, 100%); }
@@ -512,6 +512,41 @@ pre.box { white-space: pre-wrap; word-break: break-word; background: var(--surfa
   .job-head .last { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
+
+/* ============ phone ============ */
+.shot-beat { padding: var(--sp-3); }
+@media (max-width: 720px) {
+  /* under 16px iOS Safari zooms the page when a field gets focus (the board has its own zoom) */
+  :is(input:not([type=checkbox], [type=radio], [type=range]), select, textarea):not(.board *) { font-size: 16px !important; }
+
+  .scene-head .seg { max-width: 100%; }
+  .scene-head .seg button { height: auto; min-height: var(--ctl-sm); padding-top: 2px; padding-bottom: 2px; white-space: normal; }
+
+  /* running job: title on its own line so Stop and the log stay on screen */
+  .job-head { flex-wrap: wrap; row-gap: var(--sp-2); column-gap: var(--sp-2); }
+  .job-head .title { flex: 1 1 calc(100% - 24px); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .job-head .tools { margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
+  #toasts { bottom: 112px; }
+
+  #main a:not(.btn) { overflow-wrap: anywhere; }
+  .ana-sheets img { height: auto; max-width: 100%; max-height: 220px; }
+
+  /* edit plan: one block per scene instead of a six-column table */
+  .edit-table, .edit-table tbody, .edit-table td { display: block; }
+  .edit-table tr:first-child { display: none; }
+  .edit-table tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: var(--sp-2); }
+  table.list.edit-table td { border-bottom: 0; padding-left: var(--sp-1); padding-right: var(--sp-1); min-width: 0; }
+  .edit-table tr:not(.edit-tr) { border-top: 1px solid var(--border); padding-top: var(--sp-1); }
+  .edit-table tr:not(.edit-tr) td:nth-child(1) { grid-column: 1; }
+  .edit-table tr:not(.edit-tr) td:nth-child(6) { grid-column: 3; grid-row: 1; text-align: right; }
+  .edit-table tr:not(.edit-tr) td:nth-child(2) { grid-column: 1 / -1; }
+  .edit-table td[data-l]::before { content: attr(data-l); display: block; font-size: var(--fs-1); color: var(--text-muted); }
+  .edit-table td[data-l] input[type="number"] { width: 100% !important; }
+  .edit-table tr.edit-tr td { grid-column: 1 / -1; }
+  .edit-table .edit-tr .row { flex-wrap: wrap !important; }
+  .edit-table .edit-tr select { max-width: 100% !important; width: auto; min-width: 0; flex: 1 1 130px; }
+  .edit-table .edit-tr .row > span[title] { flex-basis: 100%; white-space: normal !important; }
+}
 
 /* Scene visual direction (camera) */
 .camera-box { display: flex; flex-direction: column; gap: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--r-1); background: var(--surface-2); }

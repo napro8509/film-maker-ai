@@ -1006,6 +1006,14 @@ function renderMain() {
     h("div", { role: "tabpanel" }, S.tab === "scenes" ? renderScenes() : S.tab === "story" ? renderStory() : S.tab === "board" ? renderBoardTab()
       : S.tab === "final" ? renderFinal() : renderYaml()),
   ));
+  showActiveTab(m);
+}
+
+function showActiveTab(m) {
+  const on = m.querySelector?.(".tabs button.on");
+  if (!on) return;
+  const strip = on.parentElement, a = on.getBoundingClientRect(), b = strip.getBoundingClientRect();
+  strip.scrollLeft += a.left - b.left - (b.width - a.width) / 2;
 }
 
 /* The board lives in board.js (loaded before this file). */
@@ -3105,9 +3113,9 @@ function editPlanView() {
     rows.push(h("tr", {},
       h("td", { class: "mono" }, c.id),
       h("td", { class: "small muted", title: scenes[c.id]?.prompt || "" }, (scenes[c.id]?.narration || scenes[c.id]?.prompt || "").slice(0, 48)),
-      h("td", {}, num(c.trim_start, 0, 3, 0.1, (v) => { c.trim_start = v; }, `Cắt đầu ${c.id}`)),
-      h("td", {}, num(c.trim_end, 0, 3, 0.1, (v) => { c.trim_end = v; }, `Cắt cuối ${c.id}`)),
-      h("td", {}, num(c.volume, 0, 2, 0.1, (v) => { c.volume = v; }, `Âm lượng ${c.id}`)),
+      h("td", { "data-l": "Cắt đầu" }, num(c.trim_start, 0, 3, 0.1, (v) => { c.trim_start = v; }, `Cắt đầu ${c.id}`)),
+      h("td", { "data-l": "Cắt cuối" }, num(c.trim_end, 0, 3, 0.1, (v) => { c.trim_end = v; }, `Cắt cuối ${c.id}`)),
+      h("td", { "data-l": "Âm lượng" }, num(c.volume, 0, 2, 0.1, (v) => { c.volume = v; }, `Âm lượng ${c.id}`)),
       h("td", { class: "small muted" }, len != null ? len.toFixed(1) + "s" : "")));
     if (plan.pro) rows.push(h("tr", { class: "edit-tr" },
       h("td", { colspan: 6 },
