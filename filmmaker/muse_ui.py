@@ -1,7 +1,8 @@
 """Video (and images) from Meta's Muse agent (muse.ai), by driving its chat page.
 
 Muse has no public video API: in the browser you ask the agent in chat ("make a 10 second video of ...",
-optionally with a start picture attached) and it answers with the clip. This script does that with
+optionally with a start picture attached) and it answers with the clip. Videos are asked for in a side chat
+(not the main chat): one per browser session, and a new one after a request that failed. Pictures use the main chat. This script does that with
 Playwright, using its OWN signed-in browser profile (default ~/.filmmaker/muse-profile), so it never
 locks gflow's profile while a Flow render is running.
 
@@ -560,6 +561,61 @@ def _open_chat(page, debug: Path | None):
     raise Fail(EXIT_DRIFT, "Không thấy ô chat của Muse (giao diện có thể đã thay đổi).")
 
 
+#: The side chat the videos of this browser session are asked for in (None: open a new one for the next video).
+SIDE_CHAT: dict = {"url": None}
+NEW_SIDE_CHAT = '[data-testid="hatch-chat-compose"], button[aria-label="New side chat"]'
+THREAD_ROW = '[data-testid="hatch-thread-row"]'  # sidebar: the main chat first, then side chats, newest first
+
+
+def _thread_url(page) -> str | None:
+    """The address of the side chat on screen, once it has one (an empty new chat is /thread/new)."""
+    url = page.url.split("?")[0].rstrip("/")
+    return url if "/thread/" in url and not url.endswith("/thread/new") else None
+
+
+def _side_chat_url(page, marker: str) -> str | None:
+    """The address of the side chat holding our request. A new chat can stay at /thread/new after the first
+    message (4/12/2026): then the newest side chat in the sidebar is opened and checked for our message."""
+    url = _thread_url(page)
+    if url:
+        return url
+    try:
+        page.locator(THREAD_ROW).nth(1).click(timeout=10_000)
+    except Exception:
+        return None
+    if _wait_for(lambda: _thread_url(page) and marker in page.locator("body").inner_text(), 15):
+        return _thread_url(page)
+    return None
+
+
+def _open_side_chat(page, debug: Path | None):
+    """Return the composer of the side chat for the next video: the one this session already uses, else a new
+    one. Never the main chat: no side chat means nothing is sent."""
+    url = SIDE_CHAT["url"]
+    if url:
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=90_000)
+            box = page.locator(COMPOSER).first
+            box.wait_for(state="visible", timeout=60_000)
+            if _thread_url(page) == url:
+                return box
+        except Exception:
+            pass
+        SIDE_CHAT["url"] = None
+        log("  không mở lại được side chat cũ, tạo side chat mới…")
+    _open_chat(page, debug)  # loads muse.ai and checks the sign-in
+    try:
+        page.locator(NEW_SIDE_CHAT).first.click(timeout=30_000)
+        page.wait_for_url("**/thread/**", timeout=30_000)
+        box = page.locator(COMPOSER).first
+        box.wait_for(state="visible", timeout=30_000)
+    except Exception:
+        _shot(page, debug or (None if FAIL_SHOTS["dir"] else NO_CHAT_SHOTS), "9-no-side-chat")
+        raise Fail(EXIT_DRIFT, "Không tạo được side chat trên Muse (giao diện có thể đã thay đổi). Chưa gửi gì.")
+    log("  đã tạo side chat mới trên Muse")
+    return box
+
+
 def _generate(args, kind: str, session=None) -> dict:
     """One video (kind "video") or one picture (kind "image") from the Muse chat, saved at args.out.
     `session`: an open (ctx, page) to reuse (the `serve` loop); None opens and closes a browser for this one."""
@@ -589,8 +645,9 @@ def _request(args, kind: str, ctx, page, *, own: bool) -> dict:
         prompt = build_prompt(args.prompt, image=image is not None, aspect=args.aspect, duration=args.duration,
                               refs=len(refs))
         sel, word, min_size = "video", "video", 10_000
+    keep_chat = False
     try:
-        box = _open_chat(page, debug)
+        box = _open_side_chat(page, debug) if kind == "video" else _open_chat(page, debug)
         # the composer is there; no fixed nap (was 3 s): the activity panel is waited for below
         marker = _marker(prompt)
         # Muse's activity panel (with older "Failed to create" rows) loads a moment after the chat: count
@@ -621,6 +678,7 @@ def _request(args, kind: str, ctx, page, *, own: bool) -> dict:
             box.fill(prompt)
         _shot(page, debug, "1-typed")
         if args.dry_run:
+            keep_chat = True
             return {"status": "ok", "dry_run": True, "prompt": prompt}
         _send_and_confirm(page, box, prompt, marker, debug)
         SPENT["sent"] = True
@@ -640,7 +698,12 @@ def _request(args, kind: str, ctx, page, *, own: bool) -> dict:
                 if out.stat().st_size < min_size:
                     raise Fail(EXIT_GENERATION_FAILED, f"File {word} Muse tải về quá nhỏ", spent=True)
                 _save_session(ctx, CURRENT["profile"])
-                return {"status": "ok", "local_path": str(out), "reply": page.evaluate(REPLY_AFTER_JS, marker)[:400]}
+                reply = page.evaluate(REPLY_AFTER_JS, marker)[:400]  # before the page may move to the chat's address
+                if kind == "video":
+                    SIDE_CHAT["url"] = _side_chat_url(page, marker)
+                    log(f"  side chat: {SIDE_CHAT['url'] or 'không lấy được địa chỉ'}")
+                    keep_chat = True
+                return {"status": "ok", "local_path": str(out), "reply": reply}
             if page.evaluate(FAILED_JS) > failed_before:
                 time.sleep(4)  # Muse writes a line about the failure right after the task row
                 _shot(page, debug, "9-failed")
@@ -664,8 +727,12 @@ def _request(args, kind: str, ctx, page, *, own: bool) -> dict:
         import re
         if last_reply and re.search(DECLINE_RE, last_reply, re.I):
             raise Fail(EXIT_AGENT_DECLINED, f"Muse không tạo {word}: " + last_reply[:500], spent=False)
-        raise Fail(EXIT_TIMEOUT, f"Hết thời gian chờ {word} từ Muse. Trả lời cuối: " + last_reply[:300], spent=True)
+        chat = _side_chat_url(page, marker) if kind == "video" else None
+        raise Fail(EXIT_TIMEOUT, f"Hết thời gian chờ {word} từ Muse. Trả lời cuối: " + last_reply[:300]
+                   + (f" (lấy lại: fetch --chat {chat})" if chat else ""), spent=True)
     finally:
+        if kind == "video" and not keep_chat:
+            SIDE_CHAT["url"] = None  # after a refusal Muse answers the next try from that chat's history
         if own:
             ctx.close()
 
@@ -732,7 +799,7 @@ def run_fetch(args) -> dict:
     with _playwright()() as pw:
         ctx, page = _open(pw, Path(args.profile_dir).expanduser(), args.channel, headless=True)
         try:
-            page.goto(MUSE, wait_until="domcontentloaded", timeout=90_000)
+            page.goto(args.chat or MUSE, wait_until="domcontentloaded", timeout=90_000)
             try:
                 page.locator(COMPOSER).first.wait_for(state="visible", timeout=60_000)
             except Exception:
@@ -799,6 +866,7 @@ def main(argv: list[str] | None = None) -> int:
     f = sub.add_parser("fetch", help="download the clip Muse made for an earlier message (sends nothing)")
     common(f)
     f.add_argument("--marker", required=True, help="text from that message (e.g. the end of the scene prompt)")
+    f.add_argument("--chat", help="address of the side chat that message is in (default: the main chat)")
     f.add_argument("-o", "--out", required=True)
     f.add_argument("--timeout", type=int, default=600)
     args = ap.parse_args(argv)
