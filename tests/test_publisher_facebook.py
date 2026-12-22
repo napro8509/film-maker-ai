@@ -46,3 +46,34 @@ def test_page_token_is_resolved_from_user_token():
     def http(url, **kw):
         return 200, {}, {"data": [{"id": "1", "access_token": "page"}]}
     assert P.resolve_page_token("1", "user", http_fn=http) == "page"
+
+
+def test_reel_is_always_labelled_as_ai(tmp_path):
+    import json
+    video, _ = _files(tmp_path)
+    calls = []
+    info = P.upload_facebook_reel(video, page_id="1", access_token="t", title="a", description="b",
+                                  http_fn=_fake(calls, []), log=lambda _: None)
+    finish = [json.loads(kw["data"]) for url, kw in calls
+              if url.endswith("/video_reels") and b'"finish"' in kw["data"]]
+    assert len(finish) == 1 and finish[0]["is_ai_generated"] is True
+    assert info["ai_label"] is True
+
+
+def test_reel_rejected_with_ai_label_is_not_reposted_without_it(tmp_path):
+    import json
+    import pytest
+    video, _ = _files(tmp_path)
+    calls = []
+
+    def http(url, **kw):
+        calls.append((url, kw))
+        if url.endswith("/video_reels") and b'"finish"' in kw["data"]:
+            raise P.PublishError("HTTP 400: (#100) Invalid parameter")
+        return 200, {}, {"video_id": "42", "success": True}
+
+    with pytest.raises(P.PublishError, match="nhãn AI"):
+        P.upload_facebook_reel(video, page_id="1", access_token="t", title="a", description="b",
+                               http_fn=http, log=lambda _: None)
+    finishes = [json.loads(kw["data"]) for url, kw in calls if b'"finish"' in (kw.get("data") or b"")]
+    assert len(finishes) == 1 and finishes[0]["is_ai_generated"] is True

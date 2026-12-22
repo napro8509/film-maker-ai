@@ -1,7 +1,8 @@
 """Auto-publish finished films to Facebook Reels and YouTube (Shorts / Video).
 
 Supports:
-- Facebook Graph API v20.0 (`video_reels` endpoint: start -> binary upload -> finish)
+- Facebook Graph API v26.0 (`video_reels` endpoint: start -> binary upload -> finish; always labelled as AI
+  content with `is_ai_generated`, as Meta's rules require for realistic AI video)
 - YouTube Data API v3 (`videos.insert` resumable upload + `thumbnails.set` + OAuth2 refresh token)
 - Auto-generating missing social copy via `social.py` (Claude) or falling back to storyboard metadata
 - State persistence in `<out>/publish.json` so re-runs skip already-published platforms unless `force=True`
@@ -36,7 +37,7 @@ PublishPlatform = Literal["facebook_reel", "facebook_story", "youtube"]
 PrivacyStatus = Literal["public", "unlisted", "private"]
 
 # Facebook Graph API endpoints
-FB_GRAPH_VERSION = "v20.0"
+FB_GRAPH_VERSION = "v26.0"  # first versions documenting `is_ai_generated` on /video_reels
 FB_GRAPH_BASE = f"https://graph.facebook.com/{FB_GRAPH_VERSION}"
 
 # YouTube Data API v3 endpoints
@@ -396,7 +397,7 @@ def upload_facebook_reel(
         raise PublishError(f"Facebook tải file thất bại: {upload_res}")
 
     # Phase 3: Finish & publish Reel
-    log("Facebook Reels: hoàn tất và xuất bản…")
+    log("Facebook Reels: hoàn tất và xuất bản (bật nhãn “Thông tin về AI”)…")
     finish_params = {
         "upload_phase": "finish",
         "access_token": access_token,
@@ -404,14 +405,20 @@ def upload_facebook_reel(
         "video_state": "PUBLISHED",
         "description": description,
         "title": title,
+        # Every film here is made with AI (Veo/Omni/Muse): Meta requires realistic AI video to be disclosed.
+        # On purpose there is no retry without it: a Reel never goes out unlabelled.
+        "is_ai_generated": True,
     }
     finish_body = json.dumps(finish_params).encode("utf-8")
-    _, _, finish_res = http_fn(
-        endpoint,
-        method="POST",
-        headers={"Content-Type": "application/json"},
-        data=finish_body,
-    )
+    try:
+        _, _, finish_res = http_fn(
+            endpoint,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            data=finish_body,
+        )
+    except PublishError as exc:
+        raise PublishError(f"Facebook không nhận Reel kèm nhãn AI nên chưa đăng (video_id {video_id}): {exc}") from exc
     reel_url = f"https://www.facebook.com/reel/{video_id}"
     log(f"✔ Facebook Reels đã đăng: {reel_url}")
     thumb_uploaded = False
@@ -426,6 +433,7 @@ def upload_facebook_reel(
         "description": description,
         "at": _now(),
         "thumbnail_uploaded": thumb_uploaded,
+        "ai_label": True,
         "response": finish_res,
     }
 
