@@ -49,17 +49,34 @@ AGENT_PANEL = "flow-agent-panel"
 HISTORY_BTN = f'{AGENT_PANEL} button[aria-label="Open session history"]'
 CREATE_SESSION_TEXT = "Create new session"
 ADD_MENU = "flow-add-menu-popover-content"
-# Agent settings -> Image defaults -> "Number of outputs" (x1..x4), kept per project; checked on 2026-12-03.
-AGENT_SETTINGS_BTN = f'{AGENT_PANEL} button[aria-label="Agent settings"]'
+# Since 2026-12-21 ("A more powerful Flow", early access) there is no flow-agent-panel and no "Use side panel": the
+# project page shows the chat as a small card over the grid (its offer is a row of buttons, the agent's replies are
+# one line), and the left rail's "New chat" opens a full chat page (/project/<id>/chat/new, then /chat/<session>)
+# laid out like the old side panel: our request (flow-chat-request-bubble), the agent's reply (.agent-reply: text,
+# flow-permission-message with the same Approve/Reject radios, and the new clip in flow-chat-media-gallery). The
+# driver always works on that page. The first visit may show a "What's new" dialog (flow-change-log-modal).
+NEW_CHAT_BTN = 'button[aria-label="New chat"]'
+CHAT_PAGE = "flow-agent-chat-page"
+CHANGELOG = "flow-change-log-modal"
+# Agent settings -> Image defaults -> "Number of outputs" (x1..x4), kept per project; checked on 2026-12-03. Since
+# 2026-12-21 the button sits in the prompt box ("Agent settings, Standard") and Image defaults is a dialog.
+AGENT_SETTINGS_BTN = f'{AGENT_PANEL} button[aria-label="Agent settings"], {PROMPT_BOX} button[aria-label^="Agent settings"]'
 SETTINGS_BACK_BTN = f'{AGENT_PANEL} button[aria-label="Back"]'
+SETTINGS_DIALOG = "flow-settings-dialog"
 OUTPUTS_TOGGLE = 'flow-toggles[aria-label="Number of outputs"] button[role=radio]'
 IMAGE_OUTPUTS = 4  # pictures Flow makes per request: always set to this before asking for a picture
 PARTIAL_WAIT = 90  # with some of the asked pictures in, how long without another one before settling for those
 PERMISSION = "flow-permission-message"
-BUBBLE = "flow-chat-bubble"
+# One entry per message, in order: our request, then the agent's whole turn (text, offer, later notes). Before
+# 2026-12-21 both were flow-chat-bubble.
+BUBBLE = "flow-chat-bubble, flow-chat-request-bubble, flow-chat-feed .agent-reply"
 VIDEO_TILE = "flow-video-tile"
 IMAGE_TILE = "flow-image-tile"
 GRID_TILE = "flow-grid-tile-container"  # aria-label = the media's title
+# The chat page has no grid: what the agent made is shown in its reply (aria-label = title, data-tile-id = media id),
+# oldest first. Its menu is the right-click one (no "More options" button).
+CHAT_MEDIA = "flow-chat-media-gallery .media-card"
+MEDIA_TILE = f"{GRID_TILE}, {CHAT_MEDIA}"
 VIDEO_URL = "flow-content.google/video/"  # what the page fetches when you click Download
 
 EXIT_USAGE, EXIT_AUTH, EXIT_TIMEOUT, EXIT_DRIFT, EXIT_NO_CREDITS = 2, 8, 9, 23, 37
@@ -311,6 +328,36 @@ def _open_project(page, project: str, deadline: Deadline | None = None) -> None:
         if deadline is not None and deadline.expired():
             raise _pre_send_timeout()
         raise Fail(EXIT_DRIFT, "Không thấy ô chat của Flow (giao diện có thể đã thay đổi).")
+    _dismiss_changelog(page)
+
+
+def _dismiss_changelog(page) -> None:
+    """Flow's "What's new" dialog covers the page on the first visit after an update: close it ("Get started")."""
+    try:
+        if not _wait(lambda: page.locator(CHANGELOG).count() > 0, 3):
+            return
+        btn = page.locator(f"{CHANGELOG} button", has_text="Get started")
+        if btn.count():
+            btn.first.click()
+        else:
+            page.keyboard.press("Escape")
+        _wait(lambda: page.locator(CHANGELOG).count() == 0, 5)
+        log("  đã đóng hộp thoại giới thiệu của Flow")
+    except Exception as exc:  # never fail a render over it
+        log(f"  (không đóng được hộp thoại giới thiệu của Flow: {str(exc).splitlines()[0]})")
+
+
+def _chat_page(page) -> bool:
+    """A new chat on its own page (Flow since 2026-12-21): left rail "New chat" -> /chat/new. False on older Flow."""
+    btn = page.locator(NEW_CHAT_BTN)
+    if not btn.count():
+        return False
+    btn.first.click()
+    if not _wait(lambda: page.url.rstrip("/").endswith("/chat/new") and page.locator(EDITOR).count() > 0, 20):
+        log("  (bấm “New chat” nhưng Flow chưa mở trang chat mới)")
+        return False
+    time.sleep(1.0)
+    return True
 
 
 def _side_panel(page) -> None:
@@ -337,6 +384,8 @@ def _to_side_panel(page) -> None:
 
 def _new_session(page) -> None:
     """A fresh chat, so nothing from earlier scenes is carried over."""
+    if _chat_page(page):
+        return
     _side_panel(page)
     if page.locator(NEW_SESSION_BTN).count():
         page.locator(NEW_SESSION_BTN).first.click()
@@ -371,6 +420,13 @@ def _clear_prompt(page) -> None:
         page.keyboard.press("ControlOrMeta+A")
         page.keyboard.press("Backspace")
         time.sleep(0.3)
+        # Since 2026-12-21 the keys clear the text but not the attached pictures: each chip has its own remove button.
+        for _ in range(page.locator(CHIP).count()):
+            remove = page.locator(f"{CHIP} button")
+            if not remove.count():
+                break
+            remove.first.click()
+            time.sleep(0.3)
         if not page.locator(CHIP).count() and not editor.inner_text().strip():
             break
 
@@ -446,38 +502,62 @@ def _open_uploads(page):
     page.locator(ADD_BTN).click()
     menu = page.locator(ADD_MENU)
     menu.wait_for(state="visible", timeout=15_000)
-    uploads_tab = menu.locator('[role=tab]', has_text="Uploads")
-    if uploads_tab.count():
-        uploads_tab.first.click()
-        time.sleep(0.8)
+    _menu_section(menu, "Uploads")
     return menu
 
 
-def _select_asset(page, menu, name: str, timeout: float) -> bool:
-    """Select the listed upload called `name`; True once "Add to prompt" would add exactly it.
+def _menu_section(menu, label: str) -> None:
+    """Open a section of the "+" menu: tabs before 2026-12-21, a side list (mat-list-item) since."""
+    tab = menu.locator("[role=tab], mat-list-item", has_text=label)
+    if tab.count():
+        tab.first.click()
+        time.sleep(0.8)
+
+
+def _pick_asset(page, menu, name: str, before: int, timeout: float, click_mine) -> bool:
+    """Put the listed asset called `name` in the chat box; True once a new chip is there.
 
     Seen on Flow 2026-11-11: a new upload is listed (not always first) with a spinner while Flow processes it;
     the selected upload has the class "asset-item-active" (aria-selected stays "false"); selection is one-of (a
     click moves it) and Flow REMEMBERS the last one, even from an earlier session, so "Add to prompt" is on before
-    we pick anything and would attach that old picture. That is how clips were made from the wrong scene. So:
-    click only OUR item, and press Add only when ours is the one selected, processed, and nothing else is."""
-    stem = Path(name).stem
-    mine = menu.locator(ASSET_ITEM).filter(has=page.locator(ASSET_TITLE, has_text=stem)).first
+    we pick anything and would attach that old picture. That is how clips were made from the wrong scene.
+    Since 2026-12-21 a click on an item attaches it at once and closes the menu ("asset-item-active" now only marks
+    the highlighted row). So, for both: click only OUR item once it is processed; if no chip came of the click,
+    press Add only when ours is the one selected and nothing else is. Never press Add before ours was clicked."""
     add = menu.locator("button", has_text="Add to prompt").first
     state = {"clicked": 0.0}
 
-    def selected() -> bool:
+    def done() -> bool:
+        if page.locator(CHIP).count() > before:
+            return True
+        if not menu.is_visible():
+            return False  # closed by our click: the chip may still be on its way
         info = menu.evaluate(_SELECTION_JS, name) or {}
-        if not info.get("mine"):
+        if not info.get("mine") or info.get("busy"):
             return False
-        if info.get("active"):
-            return not info.get("busy") and not info.get("others") and add.is_enabled()
-        if time.time() - state["clicked"] >= 4:
-            mine.click()
+        if not state["clicked"]:
+            click_mine()
+            state["clicked"] = time.time()
+            return False
+        if time.time() - state["clicked"] < 2:
+            return False
+        if info.get("active") and not info.get("others") and add.is_enabled():
+            add.click()
+            state["clicked"] = time.time() + 2  # give the chip time before anything else is tried
+        elif time.time() - state["clicked"] >= 4:
+            click_mine()
             state["clicked"] = time.time()
         return False
 
-    return bool(_wait(selected, timeout, 1.0))
+    return bool(_wait(done, timeout, 1.0))
+
+
+def _select_asset(page, menu, name: str, timeout: float, before: int | None = None) -> bool:
+    """Attach the listed upload called `name` (see _pick_asset); True once its chip is in the chat box."""
+    stem = Path(name).stem
+    mine = menu.locator(ASSET_ITEM).filter(has=page.locator(ASSET_TITLE, has_text=stem)).first
+    count = page.locator(CHIP).count() if before is None else before
+    return _pick_asset(page, menu, name, count, timeout, lambda: mine.click())
 
 
 def _attach_existing(page, name: str, shown: str, deadline: Deadline | None) -> str:
@@ -492,11 +572,9 @@ def _attach_existing(page, name: str, shown: str, deadline: Deadline | None) -> 
     result = "missing"
     if _wait(lambda: (menu.evaluate(_SELECTION_JS, name) or {}).get("mine"), _cap(deadline, 6), 1.0):
         result = "stuck"
-        if _select_asset(page, menu, name, _cap(deadline, 30)):
-            menu.locator("button", has_text="Add to prompt").first.click()
-            if _wait(lambda: page.locator(CHIP).count() > before, _cap(deadline, 60), 1.0):
-                result = "attached"
-                log(f"  dùng lại ảnh đã có trên Flow: {shown} (không tải lên lại)")
+        if _select_asset(page, menu, name, _cap(deadline, 60), before):
+            result = "attached"
+            log(f"  dùng lại ảnh đã có trên Flow: {shown} (không tải lên lại)")
     elif search.count():
         search.first.fill("")  # Flow may remember the search text: leave the list whole for the upload
     if menu.is_visible():
@@ -517,7 +595,6 @@ def _attach_named(page, image: Path, shown: str, deadline: Deadline | None) -> N
     if image.suffix.lower() in VIDEO_SUFFIXES:
         _video_rights(page, deadline)
     mine = menu.locator(ASSET_ITEM).filter(has=page.locator(ASSET_TITLE, has_text=image.stem)).first
-    add = menu.locator("button", has_text="Add to prompt").first
 
     def give_up(msg: str) -> Fail:
         if menu.is_visible():
@@ -538,10 +615,8 @@ def _attach_named(page, image: Path, shown: str, deadline: Deadline | None) -> N
     how = _wait(settled, _cap(deadline, 180), 1.0)
     if how is None:
         raise give_up(f"Đã tải ảnh lên nhưng không thấy “{shown}” trong danh sách ảnh của Flow.")
-    if how == "listed":
-        if not _select_asset(page, menu, name, _cap(deadline, 150)):
-            raise give_up(f"Flow chưa xử lý xong ảnh “{shown}” vừa tải lên (chưa chọn được để gắn vào chat).")
-        add.click()
+    if how == "listed" and not _select_asset(page, menu, name, _cap(deadline, 150), before):
+        raise give_up(f"Flow chưa xử lý xong ảnh “{shown}” vừa tải lên (chưa gắn được vào chat).")
     if not _wait(lambda: page.locator(CHIP).count() > before, _cap(deadline, 60), 1.0):
         raise give_up("Đã tải ảnh lên nhưng không gắn được vào ô chat của Flow.")
     if menu.is_visible():
@@ -589,15 +664,11 @@ def _attach_character(page, name: str, deadline: Deadline | None = None) -> None
     page.locator(ADD_BTN).click()
     menu = page.locator(ADD_MENU)
     menu.wait_for(state="visible", timeout=15_000)
-    tab = menu.locator("[role=tab]", has_text="Characters")
-    if tab.count():
-        tab.first.click()
-        time.sleep(0.8)
+    _menu_section(menu, "Characters")
     search = menu.locator('input[aria-label="Search assets"]')
     if search.count():
         search.first.fill(name)
         time.sleep(1.0)
-    add = menu.locator("button", has_text="Add to prompt").first
 
     def give_up(msg: str) -> Fail:
         if menu.is_visible():
@@ -608,21 +679,7 @@ def _attach_character(page, name: str, deadline: Deadline | None = None) -> None
 
     if not _wait(lambda: (menu.evaluate(_SELECTION_JS, name) or {}).get("mine"), _cap(deadline, 30), 1.0):
         raise give_up(f"Không thấy nhân vật “{name}” trong mục Characters của project Flow.")
-    state = {"clicked": 0.0}
-
-    def selected() -> bool:
-        info = menu.evaluate(_SELECTION_JS, name) or {}
-        if info.get("active"):
-            return not info.get("busy") and not info.get("others") and add.is_enabled()
-        if time.time() - state["clicked"] >= 3:
-            menu.evaluate(_CLICK_EXACT_JS, name)
-            state["clicked"] = time.time()
-        return False
-
-    if not _wait(selected, _cap(deadline, 60), 1.0):
-        raise give_up(f"Không chọn được nhân vật “{name}” để gắn vào chat của Flow.")
-    add.click()
-    if not _wait(lambda: page.locator(CHIP).count() > before, _cap(deadline, 60), 1.0):
+    if not _pick_asset(page, menu, name, before, _cap(deadline, 60), lambda: menu.evaluate(_CLICK_EXACT_JS, name)):
         raise give_up(f"Không gắn được nhân vật “{name}” vào ô chat của Flow.")
     if menu.is_visible():
         page.keyboard.press("Escape")
@@ -799,10 +856,28 @@ def run_char(args) -> dict:
                 pass
 
 
+# The project's grid (newest first), or, on the chat page that has none, what this chat made (shown oldest first,
+# so turned round). Each as [container, title].
+_MEDIA_JS = """(els, kind) => {
+  const grid = els.filter(e => e.matches('flow-grid-tile-container'));
+  const list = grid.length ? grid : els.filter(e => e.matches('flow-chat-media-gallery .media-card')).reverse();
+  return list.filter(e => e.querySelector(kind)).map(e => {
+    const img = e.querySelector(kind + ' img');
+    return {title: e.getAttribute('aria-label') || '',
+            id: (e.querySelector(kind + ' img[data-media-id]') || {getAttribute: () => null}).getAttribute('data-media-id')
+                || e.getAttribute('data-tile-id'),
+            src: img ? (img.getAttribute('src') || '') : ''};
+  });
+}"""
+
+
+def _media(page, kind: str) -> list[dict]:
+    return page.locator(MEDIA_TILE).evaluate_all(_MEDIA_JS, kind)
+
+
 def _video_titles(page) -> list[str]:
-    """Titles of the video tiles at the top of the grid (newest first)."""
-    return page.locator(GRID_TILE).evaluate_all(
-        "els => els.filter(e => e.querySelector('flow-video-tile')).map(e => e.getAttribute('aria-label') || '')")
+    """Titles of the video tiles at the top of the grid / in this chat (newest first)."""
+    return [m["title"] for m in _media(page, VIDEO_TILE)]
 
 
 def _scroll_grid_top(page) -> None:
@@ -854,8 +929,11 @@ def css_string(text: str) -> str:
 def _tile(page, title: str):
     """Locator for the video tile with this title. Looked up again on every use, because the
     virtual grid swaps tile nodes while it scrolls and re-renders."""
-    return (page.locator(f"{GRID_TILE}[aria-label={css_string(title)}]")
-            .filter(has=page.locator(VIDEO_TILE)).first)
+    label = css_string(title)
+    if page.locator(GRID_TILE).count():
+        return page.locator(f"{GRID_TILE}[aria-label={label}]").filter(has=page.locator(VIDEO_TILE)).first
+    # in a chat the newest is at the bottom
+    return page.locator(f"{CHAT_MEDIA}[aria-label={label}]").filter(has=page.locator(VIDEO_TILE)).last
 
 
 def _try_download(page, title: str, out: Path, deadline: Deadline | None = None) -> str:
@@ -875,12 +953,20 @@ def _try_download(page, title: str, out: Path, deadline: Deadline | None = None)
         if not _transient(exc):
             raise
     more = tile.locator('button[aria-label="More options"]').first
-    if not more.count():
+    if more.count():
+        try:
+            more.click(timeout=10_000)
+        except Exception:  # hover-only button in a window that is not on screen: click it directly
+            more.evaluate("b => b.click()")
+    elif page.locator(GRID_TILE).count():
         return "pending"
-    try:
-        more.click(timeout=10_000)
-    except Exception:  # hover-only button in a window that is not on screen: click it directly
-        more.evaluate("b => b.click()")
+    else:  # a clip in the chat (Flow since 2026-12-21): its menu is the right-click one
+        try:
+            tile.click(button="right", timeout=10_000)
+        except Exception as exc:
+            if not _transient(exc):
+                raise
+            tile.dispatch_event("contextmenu")
     menu = page.locator(".cdk-overlay-container [role=menuitem]")
     dl = menu.filter(has_text="Download").first
     if not _wait(lambda: dl.count() > 0, 5) or (dl.get_attribute("aria-disabled") == "true") or dl.is_disabled():
@@ -944,11 +1030,22 @@ def _poll_download(page, titles_before: list[str], out: Path, last_try: float, e
     raise PollTried()
 
 
+# Lines of the chat page that are not the agent's words: its step groups ("Worked for 1s" + the chevron icon's name)
+# and the "Thinking · 4s" indicator (since 2026-12-21).
+STEP_LINE_RE = re.compile(r"^[ \t]*(Worked(?: for [^\n]*)?|expand_more|expand_less|Thinking(?: · [^\n]*)?)[ \t]*\n?",
+                          re.M)
+
+
+def strip_steps(text: str) -> str:
+    return STEP_LINE_RE.sub("", text or "").strip("\n")
+
+
 def _bubble_texts(page) -> list[str]:
-    return page.locator(BUBBLE).evaluate_all("els => els.map(e => e.innerText)")
+    return [strip_steps(t) for t in page.locator(BUBBLE).evaluate_all("els => els.map(e => e.innerText)")]
 
 
-CREDIT_RE = re.compile(r"(\d+)\s+video generations?,?\s+costing\s+(\d+)\s+credits?", re.I)
+# "…kick off this 1 video generation, costing 5 credits?" (chat) / "Generate 1 video, costing 5 credits?" (card, 2026-12-21)
+CREDIT_RE = re.compile(r"(\d+)\s+videos?(?:\s+generations?)?,?\s+costing\s+(\d+)\s+credits?", re.I)
 NO_CREDITS_RE = re.compile(r"not enough credits|insufficient credits|out of credits|run out of credits", re.I)
 FAILED_RE = re.compile(r"(generation|video) (has )?failed|couldn['’]t (generate|create)|could not (generate|create)|"
                        r"unable to (generate|create)|violat|against (our|the) (policy|policies)|something went wrong", re.I)
@@ -1295,9 +1392,7 @@ def build_image_prompt(prompt: str, *, refs: int, aspect: str, model: str | None
 def _image_ids(page) -> list[str]:
     """Media ids of the image tiles at the top of the grid (newest first)."""
     _scroll_grid_top(page)
-    return page.locator(GRID_TILE).evaluate_all(
-        "els => els.map(e => e.querySelector('flow-image-tile img[data-media-id]'))"
-        ".filter(Boolean).map(i => i.getAttribute('data-media-id'))")
+    return [m["id"] for m in _media(page, IMAGE_TILE) if m["id"]]
 
 
 def _stable_image_ids(page, settle: float = 4.0, limit: float = 30.0) -> list[str]:
@@ -1315,9 +1410,7 @@ def _stable_image_ids(page, settle: float = 4.0, limit: float = 30.0) -> list[st
 def _new_images(page, before: list[str]) -> list[tuple[str, str]]:
     """(media id, src) of the loaded image tiles that appeared above everything that was in the grid before."""
     _scroll_grid_top(page)
-    found = page.locator(GRID_TILE).evaluate_all(
-        "els => els.map(e => e.querySelector('flow-image-tile img[data-media-id]')).filter(Boolean)"
-        ".map(i => [i.getAttribute('data-media-id'), i.getAttribute('src') || ''])")
+    found = [(m["id"], m["src"]) for m in _media(page, IMAGE_TILE) if m["id"]]
     new = []
     for mid, src in found:
         if mid in before:  # newest first: from here on, old pictures (the grid may render more of them later)
@@ -1330,14 +1423,15 @@ def _new_images(page, before: list[str]) -> list[tuple[str, str]]:
 def _set_image_outputs(page, count: int = IMAGE_OUTPUTS) -> None:
     """Agent settings -> Image defaults -> "Number of outputs" = x`count`. Best effort: the prompt asks for the
     number of pictures too, so a changed settings page only gets a log line."""
-    _side_panel(page)
+    if not page.locator(CHAT_PAGE).count():
+        _side_panel(page)
     try:
         btn = page.locator(AGENT_SETTINGS_BTN)
         if not btn.count():
             log("  (không thấy “Agent settings” của Flow, giữ cấu hình số ảnh hiện tại)")
             return
         btn.first.click()
-        defaults = page.locator(f"{AGENT_PANEL} button", has_text="Image defaults")
+        defaults = page.locator("button", has_text="Image defaults")
         defaults.first.click(timeout=10_000)
         toggle = page.locator(OUTPUTS_TOGGLE).filter(has_text=re.compile(rf"^\s*x{count}\s*$")).first
         toggle.wait_for(state="visible", timeout=10_000)
@@ -1350,6 +1444,13 @@ def _set_image_outputs(page, count: int = IMAGE_OUTPUTS) -> None:
                 log(f"  (không đặt được cấu hình ảnh x{count} trên Flow)")
     except Exception as exc:
         log(f"  (không đặt được cấu hình ảnh x{count} trên Flow: {str(exc).splitlines()[0]})")
+    close = page.locator(f'{SETTINGS_DIALOG} button[aria-label="Close"]')  # since 2026-12-21: a dialog
+    try:
+        if close.count():
+            close.first.click()
+            _wait(lambda: page.locator(SETTINGS_DIALOG).count() == 0, 5)
+    except Exception as exc:
+        log(f"  (không đóng được hộp thoại cài đặt của Flow: {str(exc).splitlines()[0]})")
     for _ in range(2):  # Image defaults -> Agent settings -> chat
         back = page.locator(SETTINGS_BACK_BTN)
         if not back.count() or not back.first.is_visible():
